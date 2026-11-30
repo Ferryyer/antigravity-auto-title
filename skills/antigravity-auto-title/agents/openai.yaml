@@ -1,0 +1,4 @@
+interface:
+  display_name: "Antigravity Auto Title"
+  short_description: "Configure and debug Paseo auto-titling for Antigravity"
+  default_prompt: "Use $antigravity-auto-title to configure or troubleshoot structured session auto-titling in Paseo."

@@ -1,6 +1,10 @@
 # antigravity-auto-title
 
-A standalone [Paseo](https://paseo.sh) server plugin that automatically generates structured, stable session titles for **Antigravity** agents after turns complete.
+[![skills.sh](https://skills.sh/b/Ferryyer/antigravity-auto-title?style=flat-square)](https://skills.sh/Ferryyer/antigravity-auto-title)
+
+A standalone [Paseo](https://paseo.sh) server plugin and Agent Skill that automatically generates structured, stable session titles for **Antigravity** agents after turns complete.
+
+> **中文简介**：面向 [Paseo](https://paseo.sh) 的独立 **Antigravity** 会话自动命名插件与零依赖 Python 标题生成器，按 `<分类 Emoji> <对象> | <持续目标>` 格式在每轮对话结束后自动生成高辨识度标题，支持 OpenAI 兼容接口、Codex CLI 与离线启发式三级回退，并内置手动改名锁定与并发竞态保护。
 
 ## Title Format
 
@@ -49,6 +53,12 @@ git clone https://github.com/Ferryyer/antigravity-auto-title.git ~/.paseo/local-
 ```
 
 Ensure `python3` (3.9+) and the `paseo` CLI are available on `PATH` (or configure overrides below), then restart or reload Paseo.
+
+### Install Companion Agent Skill (Claude Code / Codex / Cursor / Antigravity)
+
+```bash
+npx skills add Ferryyer/antigravity-auto-title
+```
 
 ## Configuration
 

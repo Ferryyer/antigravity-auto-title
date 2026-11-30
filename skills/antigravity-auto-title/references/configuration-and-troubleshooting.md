@@ -1,0 +1,46 @@
+# Configuration & Troubleshooting
+
+## Configuration Reference
+
+Optional JSON file at `~/.config/antigravity-auto-title/config.json` (override path via `ANTIGRAVITY_AUTO_TITLE_CONFIG`):
+
+```json
+{
+  "enabled": true,
+  "backend": "auto",
+  "model": "gpt-4o-mini",
+  "openai_base_url": "https://api.openai.com/v1",
+  "recent_turns": 5,
+  "model_timeout_seconds": 18,
+  "max_title_length": 48,
+  "separator": " | ",
+  "fallback_heuristic": true
+}
+```
+
+### Environment Variable Overrides
+
+| Variable | Default | Notes |
+| --- | --- | --- |
+| `ANTIGRAVITY_AUTO_TITLE_ENABLED` | `true` | Set `false` to pause hook execution without uninstalling |
+| `ANTIGRAVITY_AUTO_TITLE_BACKEND` | `auto` | `auto` (`openai` → `codex` → `heuristic`), `openai`, `codex`, `heuristic`, or `off` |
+| `ANTIGRAVITY_AUTO_TITLE_MODEL` | `gpt-4o-mini` | Model ID passed to OpenAI-compatible API or `codex exec` |
+| `OPENAI_API_KEY` / `OPENAI_BASE_URL` | — / `https://api.openai.com/v1` | Required only for the `openai` HTTP backend; never commit keys to `config.json` in Git |
+| `CODEX_BIN` | Auto-detected | Explicit path to `codex` CLI binary |
+| `ANTIGRAVITY_AUTO_TITLE_TIMEOUT` | `18` | Clamped to `3`–`60` seconds for Python model calls |
+| `ANTIGRAVITY_AUTO_TITLE_TIMEOUT_MS` | `22000` | Clamped to `3000`–`28000` ms for Node subprocess execution |
+| `ANTIGRAVITY_AUTO_TITLE_RECENT_TURNS` | `5` | Clamped to `1`–`10` user/assistant turns sent to the generator |
+| `ANTIGRAVITY_AUTO_TITLE_SEPARATOR` | `" \| "` | Supports `" \| "` or fullwidth `"｜"` |
+| `ANTIGRAVITY_AUTO_TITLE_PYTHON` | `python3` | Explicit Python 3.9+ interpreter |
+| `PASEO_BIN` / `PASEO_HOME` | `PATH` / `~/.paseo` | Paseo CLI binary and state root |
+
+## Troubleshooting and Safety Guards
+
+1. **Session never gets auto-titled**:
+   - Inspect `agent.title` vs `deriveInitialTitle(firstUserMessage)` and `agent.metadata["antigravity-auto-title.title"]`. If the user launched Paseo with a custom title or edited it manually, `canRename` intentionally returns `false`.
+   - Verify the agent provider belongs to Antigravity and `ANTIGRAVITY_AUTO_TITLE_ENABLED` is not `false`.
+2. **Subprocess timeout or `paseo` binary not found**:
+   - Daemonized Paseo servers may run with a minimal `PATH`. Set `PASEO_BIN` and `ANTIGRAVITY_AUTO_TITLE_PYTHON` in the Paseo server environment if binaries live outside `/usr/local/bin` or `/opt/homebrew/bin`.
+   - Keep `ANTIGRAVITY_AUTO_TITLE_TIMEOUT_MS` at least 3–4 seconds larger than `ANTIGRAVITY_AUTO_TITLE_TIMEOUT * 1000` so Python can fall back cleanly to `heuristic` before Node kills the subprocess.
+3. **Title rejected by format validator**:
+   - Generated candidates must start with one of the 8 category emojis (`🎬`, `🧩`, `🔎`, `🎨`, `📝`, `📅`, `⚙️`, `💬`), contain exactly one separator between `<Object>` and `<Ongoing Goal>`, stay within `max_title_length`, and strip raw filesystem paths or URLs. Invalid LLM outputs automatically fall back to `heuristic` when `fallback_heuristic` is `true`.
