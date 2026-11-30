@@ -1,0 +1,31 @@
+name: CI
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+    branches: [main]
+
+jobs:
+  test:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Set up Python
+        uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+
+      - name: Set up Node.js
+        uses: actions/setup-node@v4
+        with:
+          node-version: "23"
+
+      - name: Check Python syntax and run Python unit tests
+        run: |
+          python3 -m py_compile generate-title.py tests/test_generate_title.py
+          python3 -m unittest discover -s tests -p "test_*.py" -v
+
+      - name: Run TypeScript server tests
+        run: node --test tests/index.server.test.ts

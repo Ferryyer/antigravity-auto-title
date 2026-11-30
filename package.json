@@ -1,0 +1,25 @@
+{
+  "name": "antigravity-auto-title",
+  "version": "0.1.0",
+  "description": "Standalone Paseo plugin that automatically applies structured session titles after Antigravity turns complete.",
+  "type": "module",
+  "license": "MIT",
+  "files": [
+    "paseo-plugin.json",
+    "index.server.ts",
+    "generate-title.py",
+    "README.md",
+    "LICENSE"
+  ],
+  "scripts": {
+    "test": "npm run test:py && npm run test:ts",
+    "test:py": "python3 -m unittest discover -s tests -p \"test_*.py\" -v",
+    "test:ts": "node --test tests/index.server.test.ts",
+    "typecheck": "tsc --noEmit"
+  },
+  "devDependencies": {
+    "@getpaseo/plugin": ">=0.17.4",
+    "@types/node": "^22.0.0",
+    "typescript": "^5.8.0"
+  }
+}

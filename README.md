@@ -1,0 +1,112 @@
+# antigravity-auto-title
+
+A standalone [Paseo](https://paseo.sh) server plugin that automatically generates structured, stable session titles for **Antigravity** agents after turns complete.
+
+## Title Format
+
+Titles follow a consistent scannable structure:
+
+```text
+<category_emoji> <Object> | <Ongoing Goal>
+```
+
+Examples:
+- `🧩 auth-service | Fix token expiry`
+- `🎨 Login page | Refine responsive layout`
+- `🔎 Vector DBs | Compare query latency`
+- `⚙️ GitHub CI | Add test workflow`
+
+### Category Emojis
+
+| Emoji | Category |
+| --- | --- |
+| `🎬` | Content, video, script, or media creation |
+| `🧩` | Software, plugin, API, or tool development & bug fixes |
+| `🔎` | Research, comparison, investigation, or audit |
+| `🎨` | UI, page layout, visual design, or styling |
+| `📝` | Documentation, guides, methodology, or writing |
+| `📅` | Scheduling, reminders, or task planning |
+| `⚙️` | Environment setup, installation, or configuration |
+| `💬` | General discussion with an explicit topic |
+
+## Features
+
+- **Zero external Python dependencies**: `generate-title.py` uses only the Python standard library (Python 3.9+).
+- **Flexible title backends** (`backend: "auto"` by default):
+  1. **OpenAI-compatible HTTP API** when `OPENAI_API_KEY` (or `openai_api_key`) is configured.
+  2. **Codex CLI** (`codex exec`) when an executable `codex` binary is available.
+  3. **Deterministic offline heuristic fallback** so titles still work with no API key or network access.
+- **Manual title protection**: Tracks the plugin's last generated title in agent metadata (`antigravity-auto-title.title`) and compares against Paseo's initial first-line default, so manually renamed sessions are never overwritten.
+- **Portable path resolution**: Resolves `generate-title.py` relative to `index.server.ts`, finds `paseo` via `PASEO_BIN` or `PATH`, and supports `PASEO_HOME` and `ANTIGRAVITY_AUTO_TITLE_PYTHON`.
+
+## Installation
+
+Clone or copy this directory into Paseo's local plugins folder:
+
+```bash
+mkdir -p ~/.paseo/local-plugins
+git clone https://github.com/Ferryyer/antigravity-auto-title.git ~/.paseo/local-plugins/antigravity-auto-title
+```
+
+Ensure `python3` (3.9+) and the `paseo` CLI are available on `PATH` (or configure overrides below), then restart or reload Paseo.
+
+## Configuration
+
+Create `~/.config/antigravity-auto-title/config.json` (optional — all settings have sensible defaults):
+
+```json
+{
+  "enabled": true,
+  "backend": "auto",
+  "model": "gpt-4o-mini",
+  "openai_base_url": "https://api.openai.com/v1",
+  "recent_turns": 5,
+  "model_timeout_seconds": 18,
+  "max_title_length": 48,
+  "separator": " | ",
+  "fallback_heuristic": true
+}
+```
+
+### Environment Variables
+
+| Variable | Purpose | Default |
+| --- | --- | --- |
+| `ANTIGRAVITY_AUTO_TITLE_CONFIG` | Custom path to `config.json` | `~/.config/antigravity-auto-title/config.json` |
+| `ANTIGRAVITY_AUTO_TITLE_ENABLED` | Enable/disable hook (`true`/`false`) | `true` |
+| `ANTIGRAVITY_AUTO_TITLE_BACKEND` | `auto`, `openai`, `codex`, `heuristic`, or `off` | `auto` |
+| `ANTIGRAVITY_AUTO_TITLE_MODEL` | Model name for OpenAI-compatible or Codex backend | `gpt-4o-mini` |
+| `OPENAI_API_KEY` | API key for OpenAI-compatible HTTP endpoint | — |
+| `OPENAI_BASE_URL` | Base URL for OpenAI-compatible HTTP endpoint | `https://api.openai.com/v1` |
+| `CODEX_BIN` | Explicit path to `codex` CLI binary | Auto-detected |
+| `ANTIGRAVITY_AUTO_TITLE_TIMEOUT` | Python generator model timeout (seconds, `3`–`60`) | `18` |
+| `ANTIGRAVITY_AUTO_TITLE_TIMEOUT_MS` | Node hook subprocess timeout (ms, `3000`–`28000`) | `22000` |
+| `ANTIGRAVITY_AUTO_TITLE_RECENT_TURNS` | Number of recent user turns passed to generator (`1`–`10`) | `5` |
+| `ANTIGRAVITY_AUTO_TITLE_SEPARATOR` | Separator between Object and Goal (`" \| "` or `"｜"`) | `" \| "` |
+| `ANTIGRAVITY_AUTO_TITLE_PYTHON` | Python executable path | `python3` |
+| `PASEO_BIN` | Explicit path to `paseo` CLI binary | Auto-detected from `PATH` |
+| `PASEO_HOME` | Paseo state home directory | `~/.paseo` |
+
+## How Manual Titles Are Protected
+
+Paseo does not expose an explicit "manual vs. automatic" title flag, so `canRename(current, last, initial)` uses two safeguards:
+
+1. **Before the plugin has renamed an agent**: renaming is only allowed if the agent title is empty/`null` or still equals Paseo's auto-derived first-line default (`initial`). If the agent was started with a custom `--name` or renamed by you before the first hook runs, it is left untouched.
+2. **After the plugin has renamed an agent**: the generated title is stored in `agent.metadata["antigravity-auto-title.title"]`. On subsequent turns, renaming is only allowed while `agent.title === metadata[key]`. Any manual rename immediately freezes automatic updates for that agent.
+3. **Concurrency check**: Right before applying a rename, the plugin refreshes the agent state and aborts if the agent was archived, started a new active turn, received another message, or changed title while generation was in flight.
+
+## Development & Tests
+
+Run both the Python and Node.js test suites:
+
+```bash
+python3 -m py_compile generate-title.py tests/test_generate_title.py
+python3 -m unittest discover -s tests -p "test_*.py" -v
+node --test tests/index.server.test.ts
+```
+
+(`node --test` requires Node.js 23+ for built-in TypeScript type stripping.)
+
+## License
+
+[MIT](LICENSE)

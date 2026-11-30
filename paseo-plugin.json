@@ -1,0 +1,9 @@
+{
+  "id": "antigravity-auto-title",
+  "name": "Antigravity Auto Title",
+  "version": "0.1.0",
+  "description": "Automatically generates structured session titles for Antigravity agents in Paseo.",
+  "requirements": {
+    "paseo": ">=0.17.4"
+  }
+}
