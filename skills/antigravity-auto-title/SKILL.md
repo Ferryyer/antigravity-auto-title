@@ -33,7 +33,7 @@ git clone https://github.com/Ferryyer/antigravity-auto-title.git ~/.paseo/local-
 
 # Standalone title decision check (stdin JSON -> {action, title, reason})
 python3 generate-title.py --backend heuristic --details <<'EOF'
-{"current_title": "", "turns": [{"user": "Fix token expiry in auth-service", "assistant": "Updated refresh check."}]}
+{"current_title":"","original_goal":"Fix auth-service token expiry","recent_turns":[{"id":"1","messages":[{"role":"user","text":"Fix auth-service token expiry"}]}]}
 EOF
 
 # Run full verification suite (Python stdlib + Node 23+ TypeScript tests)
@@ -49,6 +49,7 @@ node --test tests/index.server.test.ts
 | `generate-title.py --details` returns `{"action": "keep", ...}` (or `null` without `--details`) | Topic still unclear, backend set to `off`, or candidate matches `current_title`; leave session title unchanged. |
 | `canRename(current, last, initial)` returns `false` | Session was started with a custom `--name` or manually edited by the user (`current !== initial` before first auto-title, or `current !== last` afterward); **permanently respect manual ownership**—never force-overwrite metadata to unlock it. |
 | Live refresh detects archived agent, active turn, new user message, or changed title | Concurrency guard triggered while generator was in flight; abort rename silently and let the newer turn's completion hook run cleanly. |
+| Agent title changes but workspace title stays the same | A shared workspace, incomplete member list, stale agent snapshot or manually edited workspace title prevents synchronization. Leave the workspace title alone. |
 | OpenAI HTTP failure / missing `OPENAI_API_KEY` or `codex` timeout | Under `backend: "auto"`, generator falls back along `openai → codex → heuristic` automatically; check `ANTIGRAVITY_AUTO_TITLE_TIMEOUT` (`3`–`60`s) and `ANTIGRAVITY_AUTO_TITLE_TIMEOUT_MS` (`3000`–`28000`ms) if model calls time out repeatedly. |
 
 ## Hard Guardrails
