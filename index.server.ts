@@ -3,7 +3,7 @@ import { existsSync, readFileSync } from "node:fs";
 import { homedir } from "node:os";
 import { basename, delimiter, dirname, extname, join } from "node:path";
 import { fileURLToPath } from "node:url";
-import type { PluginServerContext } from "@getpaseo/plugin/server";
+import type { PluginHookContext, PluginServerContext } from "@getpaseo/plugin/server";
 
 export const TITLE_METADATA_KEY = "antigravity-auto-title.title";
 
@@ -276,13 +276,7 @@ export function createAutoTitleHandler(deps: HookDependencies = {}) {
       turnId?: string | null;
       outcome: { kind: string };
     },
-    {
-      paseo,
-      signal,
-    }: {
-      paseo: PluginServerContext["paseo"];
-      signal: AbortSignal;
-    },
+    { paseo, signal }: PluginHookContext,
   ) => {
     if (
       agent.provider !== "antigravity" ||
@@ -290,6 +284,7 @@ export function createAutoTitleHandler(deps: HookDependencies = {}) {
       agent.parentAgentId ||
       outcome.kind !== "completed" ||
       !turnId ||
+      signal.aborted ||
       pending.has(agent.id)
     ) {
       return;
@@ -307,7 +302,7 @@ export function createAutoTitleHandler(deps: HookDependencies = {}) {
       const tail = await ref.timeline.refetch({ direction: "tail", limit: 16, wholeTurns: true });
       const recent = tail.entries.filter(({ item }) => item.type === "user_message");
       const snapshot = tail.agent;
-      if (!snapshot || snapshot.archivedAt || recent.at(-1)?.turnId !== turnId) return;
+      if (!snapshot || snapshot.archivedAt || snapshot.activeTurn || recent.at(-1)?.turnId !== turnId) return;
 
       const head = await ref.timeline.refetch({
         direction: "after",
@@ -335,13 +330,6 @@ export function createAutoTitleHandler(deps: HookDependencies = {}) {
 
       const workspace = agent.workspaceId ? paseo.workspaces.ref(agent.workspaceId) : null;
       const work = await workspace?.refresh();
-      let renameWorkspace = work?.title === previous && typeof previous === "string";
-      if (work && !previous && (work.title === null || work.title === "" || work.title === initial)) {
-        // The SDK has no workspace filter, so inspect one page and skip if incomplete.
-        const { entries, pageInfo } = await paseo.agents.list({ page: { limit: 200 } });
-        const members = entries.filter(({ agent: member }) => member.workspaceId === work.id);
-        renameWorkspace = !pageInfo.hasMore && members.length === 1 && members[0].agent.id === agent.id;
-      }
 
       const latest = (await ref.refresh())?.agent;
       if (
@@ -349,6 +337,7 @@ export function createAutoTitleHandler(deps: HookDependencies = {}) {
         latest.archivedAt ||
         latest.activeTurn ||
         latest.title !== snapshot.title ||
+        latest.metadata?.[TITLE_METADATA_KEY] !== previous ||
         latest.lastUserMessageAt !== snapshot.lastUserMessageAt ||
         signal.aborted
       ) {
@@ -357,13 +346,26 @@ export function createAutoTitleHandler(deps: HookDependencies = {}) {
 
       await renameAgent(agent.id, title, config, signal);
       await ref.setMetadata({ [TITLE_METADATA_KEY]: title });
-      if (workspace && work && renameWorkspace) {
-        const currentWork = await workspace.refresh();
-        if (currentWork && !currentWork.archivingAt && !signal.aborted && currentWork.title === work.title) {
-          await workspace.setTitle(title);
-        }
-      }
       console.log(`Updated Antigravity title for ${agent.id}`);
+      if (
+        !workspace || !work || work.archivingAt || work.title === undefined ||
+        !canRename(work.title, previous, initial) || signal.aborted
+      ) return;
+
+      // SDK 0.17.4 has no workspace filter. Never infer sole ownership from a partial page.
+      const { entries, pageInfo } = await paseo.agents.list({ page: { limit: 200 } });
+      const members = entries.filter(({ agent: member }) => member.workspaceId === work.id);
+      if (pageInfo.hasMore !== false || members.length !== 1) return;
+      const member = members[0].agent;
+      if (
+        member.id !== agent.id || member.title !== title || member.archivedAt || member.activeTurn ||
+        member.lastUserMessageAt !== snapshot.lastUserMessageAt || signal.aborted
+      ) return;
+
+      const currentWork = await workspace.refresh();
+      if (currentWork && !currentWork.archivingAt && !signal.aborted && currentWork.title === work.title) {
+        await workspace.setTitle(title);
+      }
     } catch (error) {
       if (!signal.aborted) {
         console.warn(`[antigravity-auto-title] Failed to update title for ${agent.id}:`, error);

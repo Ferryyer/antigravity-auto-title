@@ -40,7 +40,7 @@ Examples:
   1. **OpenAI-compatible HTTP API** when `OPENAI_API_KEY` (or `openai_api_key`) is configured.
   2. **Codex CLI** (`codex exec`) when an executable `codex` binary is available.
   3. **Deterministic offline heuristic fallback** so titles still work with no API key or network access.
-- **Manual title protection**: Tracks the plugin's last generated title in agent metadata (`antigravity-auto-title.title`) and compares against Paseo's initial first-line default, so manually renamed sessions are never overwritten.
+- **Manual title protection**: Checks the live title, ownership metadata and turn state again before applying a generated name. Workspace updates also require a complete single-agent listing.
 - **Portable path resolution**: Resolves `generate-title.py` relative to `index.server.ts`, finds `paseo` via `PASEO_BIN` or `PATH`, and supports `PASEO_HOME` and `ANTIGRAVITY_AUTO_TITLE_PYTHON`.
 
 ## Installation
@@ -99,11 +99,16 @@ Create `~/.config/antigravity-auto-title/config.json` (optional — all settings
 
 ## How Manual Titles Are Protected
 
-Paseo does not expose an explicit "manual vs. automatic" title flag, so `canRename(current, last, initial)` uses two safeguards:
+Paseo does not expose an explicit "manual vs. automatic" title flag. The plugin checks the following before updating a title.
 
 1. **Before the plugin has renamed an agent**: renaming is only allowed if the agent title is empty/`null` or still equals Paseo's auto-derived first-line default (`initial`). If the agent was started with a custom `--name` or renamed by you before the first hook runs, it is left untouched.
 2. **After the plugin has renamed an agent**: the generated title is stored in `agent.metadata["antigravity-auto-title.title"]`. On subsequent turns, renaming is only allowed while `agent.title === metadata[key]`. Any manual rename immediately freezes automatic updates for that agent.
-3. **Concurrency check**: Right before applying a rename, the plugin refreshes the agent state and aborts if the agent was archived, started a new active turn, received another message, or changed title while generation was in flight.
+3. **Concurrency check**: Before applying a rename, the plugin refreshes the agent. It stops if the title or its ownership metadata changed, the agent was archived, another turn started, or a new message arrived.
+4. **Workspace check**: After the agent rename, the plugin checks one page of up to 200 agents. A partial page, another member, or a stale agent snapshot leaves the workspace alone. The workspace must still have its original or plugin-managed name when refreshed.
+
+These are separate reads and writes. A manual edit made between the last check and the write can still race with the plugin.
+
+插件会在改名前重新检查会话标题、归属记录和活动状态。只有成员信息完整、工作区仅有当前会话且名称仍符合条件时，才会同步工作区名称。检查和写入分开执行，在两者之间发生的手动编辑仍可能与自动改名冲突。
 
 ## Development & Tests
 

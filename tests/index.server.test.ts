@@ -138,7 +138,7 @@ test("createAutoTitleHandler renames agent, records metadata, and updates single
         },
       }),
       list: async () => ({
-        entries: [{ agent: { id: "agent-1", workspaceId: "ws-1" } }],
+        entries: [{ agent: { ...snapshotAgent, workspaceId: "ws-1", title: renamedCalls.at(-1)?.title } }],
         pageInfo: { hasMore: false },
       }),
     },
@@ -248,4 +248,108 @@ test("createAutoTitleHandler skips manual titles without invoking generator", as
   );
 
   assert.equal(generatorInvoked, false);
+});
+
+async function runManagedTurn(options: {
+  more?: boolean;
+  joined?: boolean;
+  archived?: boolean;
+  active?: boolean;
+  titleChanged?: boolean;
+  messageAfterRename?: boolean;
+  activeAfterRename?: boolean;
+  metadataChanged?: boolean;
+  agentEdited?: boolean;
+  workspaceEdited?: boolean;
+  archiving?: boolean;
+} = {}) {
+  const previous = "🧩 Queue | Add retries";
+  const next = "🧩 Queue | Test retries";
+  const snapshot = {
+    id: "agent",
+    workspaceId: "workspace",
+    title: previous,
+    metadata: { [TITLE_METADATA_KEY]: previous },
+    lastUserMessageAt: "2026-01-01T00:00:00Z",
+  };
+  const writes: string[] = [];
+  const ref = {
+    timeline: {
+      refetch: async () => ({
+        epoch: 1,
+        agent: snapshot,
+        entries: [{ turnId: "turn", item: { type: "user_message", text: "Test retry logic" } }],
+      }),
+    },
+    refresh: async () => ({
+      agent: {
+        ...snapshot,
+        title: options.agentEdited ? "Hand picked" : previous,
+        metadata: options.metadataChanged ? {} : snapshot.metadata,
+        archivedAt: options.archived ? "2026-01-02" : null,
+        activeTurn: options.active ? { id: "next" } : null,
+      },
+    }),
+    setMetadata: async () => { writes.push("metadata"); },
+  };
+  const workspace = {
+    refresh: async () => ({
+      id: snapshot.workspaceId,
+      title: options.workspaceEdited && writes.length ? "Team plan" : previous,
+      archivingAt: options.archiving ? "2026-01-02" : null,
+    }),
+    setTitle: async () => { writes.push("workspace"); },
+  };
+  const paseo = {
+    agents: {
+      ref: () => ref,
+      list: async () => {
+        const current = {
+          ...snapshot,
+          title: options.titleChanged ? "Hand picked" : next,
+          activeTurn: options.activeAfterRename ? { id: "next" } : null,
+          lastUserMessageAt: options.messageAfterRename ? "2026-01-02" : snapshot.lastUserMessageAt,
+        };
+        const entries = [{ agent: current }];
+        if (options.joined && writes.length) {
+          entries.push({ agent: { ...current, id: "other" } });
+        }
+        return { entries, pageInfo: { hasMore: Boolean(options.more) } };
+      },
+    },
+    workspaces: { ref: () => workspace },
+  };
+  const handler = createAutoTitleHandler({
+    config: resolveConfig({}, tmpdir(), tmpdir()),
+    runGenerator: async () => next,
+    renameAgent: async () => { writes.push("agent"); },
+  });
+  await handler(
+    {
+      agent: { ...snapshot, provider: "antigravity", cwd: "repo" },
+      turnId: "turn",
+      outcome: { kind: "completed" },
+    },
+    { paseo: paseo as never, signal: new AbortController().signal },
+  );
+  return writes;
+}
+
+test("a managed workspace still needs a complete single-agent snapshot after the rename", async () => {
+  assert.deepEqual(await runManagedTurn(), ["agent", "metadata", "workspace"]);
+  for (const options of [
+    { joined: true }, { more: true }, { titleChanged: true },
+    { workspaceEdited: true }, { archiving: true },
+    { activeAfterRename: true }, { messageAfterRename: true },
+  ]) {
+    assert.deepEqual(await runManagedTurn(options), ["agent", "metadata"], JSON.stringify(options));
+  }
+});
+
+test("new activity, archive, edits and metadata changes stop a stale agent update", async () => {
+  for (const options of [
+    { archived: true }, { active: true }, { agentEdited: true }, { metadataChanged: true },
+  ]) {
+    assert.deepEqual(await runManagedTurn(options), [], JSON.stringify(options));
+  }
 });
