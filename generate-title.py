@@ -13,6 +13,7 @@ import json
 import os
 import re
 import shutil
+import signal
 import subprocess
 import sys
 import tempfile
@@ -1304,5 +1305,12 @@ def main(argv: list[str] | None = None) -> int:
     return 0
 
 
+def _stop_hook_generator(signum: int, _frame: Any) -> None:
+    # Unwind subprocess.run and TemporaryDirectory before the hook's grace period expires.
+    raise SystemExit(128 + signum)
+
+
 if __name__ == "__main__":
+    if os.name == "posix" and PARENT_DEADLINE in os.environ:
+        signal.signal(signal.SIGTERM, _stop_hook_generator)
     raise SystemExit(main())
