@@ -134,6 +134,25 @@ These are separate reads and writes. A manual edit made between the last check a
 
 插件会在改名前重新检查会话标题、归属记录和活动状态。只有成员信息完整、工作区仅有当前会话且名称仍符合条件时，才会同步工作区名称。检查和写入分开执行，在两者之间发生的手动编辑仍可能与自动改名冲突。
 
+## Overlapping turns / 连续回合
+
+Each agent has one active title update and space for one waiting completion in
+this plugin process. A later completion can replace the waiting one after the
+plugin verifies its turn ID against the live timeline. Duplicate callbacks for
+an active or waiting turn are ignored. Different agents run independently.
+
+A waiting callback keeps its own cancellation signal. When it runs, the plugin
+reads fresh context and checks title ownership again. Before renaming, it also
+checks the latest user turn and timeline epoch. A stale or missing timeline,
+manual edit, active turn or archive stops the update. The plugin cannot undo
+a rename already sent to Paseo. Acknowledged renames save their ownership
+metadata before the next update takes over, unless the hook was cancelled.
+
+同一会话同时只执行一次标题更新，另保留一个等待位置。较新的已完成回合须通过当前时间线核验才能替换等待项。
+重复通知不会再次启动正在处理或等待的回合。不同会话互不阻塞。排队后会重新读取上下文，
+改名前再次核对回合、时间线版本、标题归属和活动状态。已发出的改名无法撤回。
+等待只保存在当前插件进程中，重启后不会重放。
+
 ## Development & Tests
 
 Run both the Python and Node.js test suites:

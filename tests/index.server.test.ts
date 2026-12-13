@@ -390,3 +390,291 @@ test("config and generator warnings contain no file paths or subprocess messages
     rmSync(dir, { recursive: true, force: true });
   }
 });
+
+function deferred() {
+  let resolve!: () => void;
+  const promise = new Promise<void>(done => { resolve = done; });
+  return { promise, resolve };
+}
+
+// Keep timestamps equal so stale results cannot be rejected by a clock comparison alone.
+function overlappingTurns(pauseAt: "generate" | "rename" = "generate") {
+  const started = deferred();
+  const release = deferred();
+  const generated: string[] = [];
+  const writes: string[] = [];
+  let active = 0;
+  let peak = 0;
+  let latest = "one";
+  let title = "Initial goal";
+  let metadata: Record<string, string> = {};
+  let archived = false;
+  let running = false;
+  let failFirst = false;
+  let pauseRead: Promise<void> | undefined;
+  let epoch = 1;
+  const snapshot = () => ({
+    id: "test-agent", title, metadata: { ...metadata },
+    lastUserMessageAt: "2026-01-01T00:00:00Z",
+    activeTurn: running ? { id: "busy" } : null,
+    archivedAt: archived ? "2026-01-02" : null,
+  });
+  const paseo = {
+    agents: {
+      ref: () => ({
+        timeline: {
+          refetch: async ({ direction }: { direction: string }) => {
+            const result = {
+              epoch, agent: snapshot(),
+              entries: [direction === "tail"
+                ? { turnId: latest, item: { type: "user_message", text: "Goal " + latest } }
+                : { turnId: "one", item: { type: "user_message", text: "Initial goal" } }],
+            };
+            const wait = pauseRead;
+            pauseRead = undefined;
+            if (wait) await wait;
+            return result;
+          },
+        },
+        refresh: async () => ({ agent: snapshot() }),
+        setMetadata: async (values: Record<string, string>) => {
+          metadata = { ...metadata, ...values };
+          writes.push("metadata " + values[TITLE_METADATA_KEY]);
+        },
+      }),
+    },
+  };
+  const handler = createAutoTitleHandler({
+    config: resolveConfig({}, "fixture", "."),
+    runGenerator: async input => {
+      const turn = input.recent_turns.at(-1)!.id;
+      generated.push(turn);
+      peak = Math.max(peak, ++active);
+      try {
+        if (turn === "one" && pauseAt === "generate") {
+          started.resolve();
+          await release.promise;
+          if (failFirst) throw new Error("synthetic failure");
+        }
+        return "Title " + turn;
+      } finally {
+        active--;
+      }
+    },
+    renameAgent: async (_, value) => {
+      title = value;
+      writes.push("agent " + value);
+      if (pauseAt === "rename" && value === "Title one") {
+        started.resolve();
+        await release.promise;
+      }
+    },
+  });
+  function notify(turnId: string, signal = new AbortController().signal, kind = "completed") {
+    return handler(
+      { agent: { id: "test-agent", provider: "antigravity", cwd: "repo" }, turnId, outcome: { kind } },
+      { paseo: paseo as never, signal },
+    );
+  }
+  return {
+    notify, generated, writes, started: started.promise, release: release.resolve,
+    complete(turnId: string, signal?: AbortSignal) {
+      latest = turnId;
+      return notify(turnId, signal);
+    },
+    peak: () => peak,
+    advanceWithoutHook() { latest = "later"; },
+    changeEpoch() { epoch++; },
+    holdRead(until: Promise<void>) { pauseRead = until; },
+    edit() { title = "Manual title"; },
+    archive() { archived = true; },
+    resume() { running = true; },
+    reject() { failFirst = true; },
+  };
+}
+
+const settleHooks = () => new Promise<void>(resolve => setImmediate(resolve));
+
+test("overlapping completions coalesce to the most recent turn in the live timeline", async () => {
+  const session = overlappingTurns();
+  const first = session.complete("one");
+  await session.started;
+  const second = session.complete("two");
+  await settleHooks();
+  const third = session.complete("three");
+  await settleHooks();
+  const late = session.notify("two");
+  const duplicate = session.notify("three");
+  await settleHooks();
+  session.release();
+  await Promise.all([first, second, third, late, duplicate]);
+  assert.deepEqual(session.generated, ["one", "three"]);
+  assert.deepEqual(session.writes, ["agent Title three", "metadata Title three"]);
+  assert.equal(session.peak(), 1);
+});
+
+test("waiting work rechecks ownership, archive and activity before generation", async () => {
+  for (const change of ["edit", "archive", "resume"] as const) {
+    const session = overlappingTurns();
+    const first = session.complete("one");
+    await session.started;
+    const next = session.complete("two");
+    await settleHooks();
+    session[change]();
+    session.release();
+    await Promise.all([first, next]);
+    assert.deepEqual(session.generated, ["one"], change);
+    assert.deepEqual(session.writes, [], change);
+  }
+});
+
+test("duplicate, failed and out-of-order notifications do not cancel a valid title", async () => {
+  const session = overlappingTurns();
+  const first = session.complete("one");
+  await session.started;
+  await session.notify("one");
+  await session.notify("old");
+  await session.notify("failed", new AbortController().signal, "failed");
+  session.release();
+  await first;
+  assert.deepEqual(session.generated, ["one"]);
+  assert.deepEqual(session.writes, ["agent Title one", "metadata Title one"]);
+});
+
+test("a rejected generator releases its slot for the next turn", async t => {
+  t.mock.method(console, "warn", () => {});
+  const session = overlappingTurns();
+  session.reject();
+  const first = session.complete("one");
+  await session.started;
+  const next = session.complete("two");
+  await settleHooks();
+  session.release();
+  await Promise.all([first, next]);
+  assert.deepEqual(session.generated, ["one", "two"]);
+  assert.deepEqual(session.writes, ["agent Title two", "metadata Title two"]);
+});
+
+test("cancelling a waiting callback releases it without reviving the obsolete result", async () => {
+  const session = overlappingTurns();
+  const first = session.complete("one");
+  await session.started;
+  const cancel = new AbortController();
+  const next = session.complete("two", cancel.signal);
+  await settleHooks();
+  cancel.abort();
+  await next;
+  session.release();
+  await first;
+  assert.deepEqual(session.writes, []);
+  await session.complete("three");
+  assert.deepEqual(session.generated, ["one", "three"]);
+  assert.deepEqual(session.writes, ["agent Title three", "metadata Title three"]);
+});
+
+test("a turn arriving during rename waits for the acknowledged title metadata", async () => {
+  const session = overlappingTurns("rename");
+  const one = session.complete("one");
+  await session.started;
+  const two = session.complete("two");
+  await settleHooks();
+  assert.deepEqual(session.writes, ["agent Title one"]);
+  session.release();
+  await Promise.all([one, two]);
+  assert.deepEqual(session.writes, [
+    "agent Title one", "metadata Title one", "agent Title two", "metadata Title two",
+  ]);
+});
+
+test("an unseen later turn with the same timestamp prevents a stale write", async () => {
+  const session = overlappingTurns();
+  const one = session.complete("one");
+  await session.started;
+  session.advanceWithoutHook();
+  session.release();
+  await one;
+  assert.deepEqual(session.writes, []);
+});
+
+test("a cancelled active callback does not cancel another turn's signal", async () => {
+  const session = overlappingTurns();
+  const cancel = new AbortController();
+  const first = session.complete("one", cancel.signal);
+  await session.started;
+  const next = session.complete("two");
+  await settleHooks();
+  cancel.abort();
+  session.release();
+  await Promise.all([first, next]);
+  assert.deepEqual(session.writes, ["agent Title two", "metadata Title two"]);
+});
+
+test("an older timeline read resolving late cannot steal the waiting slot", async () => {
+  const session = overlappingTurns();
+  const one = session.complete("one");
+  await session.started;
+  const reading = deferred();
+  session.holdRead(reading.promise);
+  const two = session.complete("two");
+  const three = session.complete("three");
+  await settleHooks();
+  reading.resolve();
+  await settleHooks();
+  session.release();
+  await Promise.all([one, two, three]);
+  assert.deepEqual(session.generated, ["one", "three"]);
+  assert.deepEqual(session.writes, ["agent Title three", "metadata Title three"]);
+});
+
+test("a rewritten timeline invalidates the verdict even when it reuses a turn ID", async () => {
+  const session = overlappingTurns();
+  const one = session.complete("one");
+  await session.started;
+  session.changeEpoch();
+  session.release();
+  await one;
+  assert.deepEqual(session.writes, []);
+});
+
+test("separate agents generate independently even when their turn IDs match", async () => {
+  const started = deferred();
+  const release = deferred();
+  const writes: string[] = [];
+  const handler = createAutoTitleHandler({
+    config: resolveConfig({}, "fixture", "."),
+    runGenerator: async input => {
+      if (input.project_hint === "first") {
+        started.resolve();
+        await release.promise;
+      }
+      return "Title " + input.project_hint;
+    },
+    renameAgent: async (id, title) => { writes.push(id + " " + title); },
+  });
+  function run(id: string) {
+    const agent = { id, provider: "antigravity", cwd: id, title: "Default" };
+    const paseo = {
+      agents: {
+        ref: () => ({
+          timeline: { refetch: async () => ({
+            epoch: 1, agent,
+            entries: [{ turnId: "shared", item: { type: "user_message", text: "Default" } }],
+          }) },
+          refresh: async () => ({ agent }),
+          setMetadata: async () => {},
+        }),
+      },
+    };
+    return handler(
+      { agent, turnId: "shared", outcome: { kind: "completed" } },
+      { paseo: paseo as never, signal: new AbortController().signal },
+    );
+  }
+  const first = run("first");
+  await started.promise;
+  await run("second");
+  assert.deepEqual(writes, ["second Title second"]);
+  release.resolve();
+  await first;
+  assert.deepEqual(writes, ["second Title second", "first Title first"]);
+});

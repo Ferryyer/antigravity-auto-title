@@ -261,8 +261,37 @@ function defaultRenameAgent(
   });
 }
 
+interface TitleSlot {
+  turnId: string;
+  order: number;
+  superseded: boolean;
+  waiting?: { turnId: string; resume: (run: boolean) => void };
+}
+
+// Keep only one waiting callback. Its own hook context stays alive until it
+// takes the slot, is replaced by a newer completion, or is cancelled.
+function waitForTitleSlot(slot: TitleSlot, turnId: string, order: number, signal: AbortSignal) {
+  return new Promise<boolean>((resolve) => {
+    const cancel = () => waiter.resume(false);
+    const waiter = {
+      turnId,
+      resume(run: boolean) {
+        signal.removeEventListener("abort", cancel);
+        if (slot.waiting === waiter) slot.waiting = undefined;
+        resolve(run);
+      },
+    };
+    slot.waiting?.resume(false);
+    slot.order = order;
+    slot.superseded = true;
+    slot.waiting = waiter;
+    signal.addEventListener("abort", cancel, { once: true });
+  });
+}
+
 export function createAutoTitleHandler(deps: HookDependencies = {}) {
-  const pending = new Set<string>();
+  const pending = new Map<string, TitleSlot>();
+  let sequence = 0;
 
   return async (
     {
@@ -289,40 +318,76 @@ export function createAutoTitleHandler(deps: HookDependencies = {}) {
       agent.parentAgentId ||
       outcome.kind !== "completed" ||
       !turnId ||
-      signal.aborted ||
-      pending.has(agent.id)
+      signal.aborted
     ) {
       return;
     }
 
-    const config = deps.config ?? resolveConfig();
+    let config = deps.config ?? resolveConfig();
     if (!config.enabled) return;
 
     const runGenerator = deps.runGenerator ?? defaultRunGenerator;
     const renameAgent = deps.renameAgent ?? defaultRenameAgent;
 
-    pending.add(agent.id);
+    const order = ++sequence;
+    let owned: TitleSlot | undefined;
     let stage = "read the session";
     try {
       const ref = paseo.agents.ref(agent.id);
-      const tail = await ref.timeline.refetch({ direction: "tail", limit: 16, wholeTurns: true });
-      const recent = tail.entries.filter(({ item }) => item.type === "user_message");
-      const snapshot = tail.agent;
-      if (!snapshot || snapshot.archivedAt || snapshot.activeTurn || recent.at(-1)?.turnId !== turnId) return;
+      async function readTurn(limit: number) {
+        const tail = await ref.timeline.refetch({ direction: "tail", limit, wholeTurns: true });
+        const recent = tail.entries.filter(({ item }) => item.type === "user_message");
+        const snapshot = tail.agent;
+        if (
+          signal.aborted || !snapshot || snapshot.id !== agent.id || snapshot.archivedAt ||
+          snapshot.activeTurn || recent.at(-1)?.turnId !== turnId
+        ) return null;
+        return {
+          epoch: tail.epoch,
+          recent,
+          title: snapshot.title,
+          previous: snapshot.metadata?.[TITLE_METADATA_KEY],
+          messageAt: snapshot.lastUserMessageAt,
+        };
+      }
+
+      let busy = pending.get(agent.id);
+      if (busy) {
+        if (busy.turnId === turnId || busy.waiting?.turnId === turnId) return;
+        // A delayed notification for an earlier turn must not displace a valid one.
+        if (!(await readTurn(1)) || signal.aborted) return;
+        busy = pending.get(agent.id);
+        if (busy && (busy.order > order || busy.turnId === turnId || busy.waiting?.turnId === turnId)) return;
+      }
+      if (busy) {
+        if (!(await waitForTitleSlot(busy, turnId, order, signal))) return;
+        owned = busy;
+        config = deps.config ?? resolveConfig();
+        if (!config.enabled) return;
+      } else {
+        owned = { turnId, order, superseded: false };
+        pending.set(agent.id, owned);
+      }
+      const stale = () => signal.aborted || owned?.superseded;
+      if (stale()) return;
+      // Waiting can outlive a manual edit, a new turn or an archive operation.
+      const current = await readTurn(16);
+      if (!current || stale()) return;
+      const { epoch, recent, title: originalTitle, previous, messageAt } = current;
 
       const head = await ref.timeline.refetch({
         direction: "after",
-        cursor: { epoch: tail.epoch, seq: 0 },
+        cursor: { epoch, seq: 0 },
         limit: 16,
       });
+      if (stale() || head.epoch !== epoch) return;
       const first = head.entries.find(({ item }) => item.type === "user_message")?.item;
       const original = first?.type === "user_message" ? first.text.trim() : "";
       const initial = deriveInitialTitle(original);
-      const previous = snapshot.metadata?.[TITLE_METADATA_KEY];
-      if (!canRename(snapshot.title, previous, initial)) return;
+      if (!canRename(originalTitle, previous, initial)) return;
 
       const context = buildGeneratorContext({
-        currentTitle: snapshot.title,
+        currentTitle: originalTitle,
         cwd: agent.cwd,
         originalGoal: original,
         recentUserEntries: recent.flatMap(({ item, turnId: id }) =>
@@ -333,33 +398,44 @@ export function createAutoTitleHandler(deps: HookDependencies = {}) {
 
       stage = "generate a title";
       const title = await runGenerator(context, config, signal);
-      if (!title || title === snapshot.title || signal.aborted) return;
+      if (!title || title === originalTitle || stale()) return;
 
       stage = "recheck title ownership";
       const workspace = agent.workspaceId ? paseo.workspaces.ref(agent.workspaceId) : null;
       const work = await workspace?.refresh();
+      const workTitle = work?.title;
+      if (stale()) return;
 
+      // Message timestamps can collide, and a later turn's hook can be delayed.
+      const finalTurn = await readTurn(1);
+      if (
+        !finalTurn || finalTurn.epoch !== epoch || finalTurn.title !== originalTitle ||
+        finalTurn.previous !== previous || finalTurn.messageAt !== messageAt || stale()
+      ) return;
       const latest = (await ref.refresh())?.agent;
       if (
         !latest ||
+        latest.id !== agent.id ||
         latest.archivedAt ||
         latest.activeTurn ||
-        latest.title !== snapshot.title ||
+        latest.title !== originalTitle ||
         latest.metadata?.[TITLE_METADATA_KEY] !== previous ||
-        latest.lastUserMessageAt !== snapshot.lastUserMessageAt ||
-        signal.aborted
+        latest.lastUserMessageAt !== messageAt ||
+        stale()
       ) {
         return;
       }
 
       stage = "rename the agent";
       await renameAgent(agent.id, title, config, signal);
+      if (signal.aborted) return;
+      // Record an acknowledged rename before handing ownership to the next turn.
       stage = "save title metadata";
       await ref.setMetadata({ [TITLE_METADATA_KEY]: title });
       console.log("[antigravity-auto-title] Updated title.");
       if (
-        !workspace || !work || work.archivingAt || work.title === undefined ||
-        !canRename(work.title, previous, initial) || signal.aborted
+        !workspace || !work || work.id !== agent.workspaceId || work.archivingAt || workTitle === undefined ||
+        !canRename(workTitle, previous, initial) || stale()
       ) return;
 
       // SDK 0.17.4 has no workspace filter. Never infer sole ownership from a partial page.
@@ -370,11 +446,14 @@ export function createAutoTitleHandler(deps: HookDependencies = {}) {
       const member = members[0].agent;
       if (
         member.id !== agent.id || member.title !== title || member.archivedAt || member.activeTurn ||
-        member.lastUserMessageAt !== snapshot.lastUserMessageAt || signal.aborted
+        member.lastUserMessageAt !== messageAt || stale()
       ) return;
 
       const currentWork = await workspace.refresh();
-      if (currentWork && !currentWork.archivingAt && !signal.aborted && currentWork.title === work.title) {
+      if (
+        currentWork && currentWork.id === agent.workspaceId && !currentWork.archivingAt &&
+        !stale() && currentWork.title === workTitle
+      ) {
         stage = "rename the workspace";
         await workspace.setTitle(title);
       }
@@ -384,7 +463,16 @@ export function createAutoTitleHandler(deps: HookDependencies = {}) {
         console.warn(`[antigravity-auto-title] Could not ${stage}.`);
       }
     } finally {
-      pending.delete(agent.id);
+      if (owned) {
+        const next = owned.waiting;
+        if (next) {
+          owned.turnId = next.turnId;
+          owned.superseded = false;
+          next.resume(true);
+        } else {
+          pending.delete(agent.id);
+        }
+      }
     }
   };
 }
