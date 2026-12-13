@@ -118,8 +118,8 @@ export function resolveConfig(
       if (parsed && typeof parsed === "object" && !Array.isArray(parsed)) {
         fileConfig = parsed as Record<string, unknown>;
       }
-    } catch (error) {
-      console.warn(`[antigravity-auto-title] Ignoring unreadable config at ${configPath}:`, error);
+    } catch {
+      console.warn("[antigravity-auto-title] Could not read the plugin configuration.");
     }
   }
 
@@ -182,8 +182,13 @@ export function canRename(current: string | null, last: unknown, initial: string
   return current === null || current === "" || current === initial;
 }
 
+function prefix(text: string, units: number): string {
+  // Preserve the hook's UTF-16 size limit without passing a dangling high surrogate to Python.
+  return text.slice(0, units).replace(/[\uD800-\uDBFF]$/, "");
+}
+
 export function deriveInitialTitle(firstMessageText: string): string {
-  return firstMessageText.trim().split(/\r?\n/, 1)[0].replace(/\s+/g, " ").slice(0, 60).trim();
+  return prefix(firstMessageText.trim().split(/\r?\n/, 1)[0].replace(/\s+/g, " "), 60).trim();
 }
 
 export function buildGeneratorContext(params: {
@@ -195,15 +200,15 @@ export function buildGeneratorContext(params: {
 }): GeneratorContext {
   return {
     current_title: params.currentTitle ?? "",
-    project_hint: basename(params.cwd),
-    original_goal: params.originalGoal.slice(0, 800),
+    project_hint: basename(params.cwd.replaceAll("\\", "/")),
+    original_goal: prefix(params.originalGoal, 800),
     recent_turns: params.recentUserEntries
       .filter((entry): entry is { turnId: string; text: string } => Boolean(entry.turnId))
+      .slice(-params.recentTurnsLimit)
       .map((entry) => ({
         id: entry.turnId,
-        messages: [{ role: "user" as const, text: entry.text.slice(0, 1200) }],
-      }))
-      .slice(-params.recentTurnsLimit),
+        messages: [{ role: "user" as const, text: prefix(entry.text, 1200) }],
+      })),
   };
 }
 
@@ -297,6 +302,7 @@ export function createAutoTitleHandler(deps: HookDependencies = {}) {
     const renameAgent = deps.renameAgent ?? defaultRenameAgent;
 
     pending.add(agent.id);
+    let stage = "read the session";
     try {
       const ref = paseo.agents.ref(agent.id);
       const tail = await ref.timeline.refetch({ direction: "tail", limit: 16, wholeTurns: true });
@@ -325,9 +331,11 @@ export function createAutoTitleHandler(deps: HookDependencies = {}) {
         recentTurnsLimit: config.recentTurns,
       });
 
+      stage = "generate a title";
       const title = await runGenerator(context, config, signal);
       if (!title || title === snapshot.title || signal.aborted) return;
 
+      stage = "recheck title ownership";
       const workspace = agent.workspaceId ? paseo.workspaces.ref(agent.workspaceId) : null;
       const work = await workspace?.refresh();
 
@@ -344,15 +352,18 @@ export function createAutoTitleHandler(deps: HookDependencies = {}) {
         return;
       }
 
+      stage = "rename the agent";
       await renameAgent(agent.id, title, config, signal);
+      stage = "save title metadata";
       await ref.setMetadata({ [TITLE_METADATA_KEY]: title });
-      console.log(`Updated Antigravity title for ${agent.id}`);
+      console.log("[antigravity-auto-title] Updated title.");
       if (
         !workspace || !work || work.archivingAt || work.title === undefined ||
         !canRename(work.title, previous, initial) || signal.aborted
       ) return;
 
       // SDK 0.17.4 has no workspace filter. Never infer sole ownership from a partial page.
+      stage = "verify workspace membership";
       const { entries, pageInfo } = await paseo.agents.list({ page: { limit: 200 } });
       const members = entries.filter(({ agent: member }) => member.workspaceId === work.id);
       if (pageInfo.hasMore !== false || members.length !== 1) return;
@@ -364,11 +375,13 @@ export function createAutoTitleHandler(deps: HookDependencies = {}) {
 
       const currentWork = await workspace.refresh();
       if (currentWork && !currentWork.archivingAt && !signal.aborted && currentWork.title === work.title) {
+        stage = "rename the workspace";
         await workspace.setTitle(title);
       }
-    } catch (error) {
+    } catch {
       if (!signal.aborted) {
-        console.warn(`[antigravity-auto-title] Failed to update title for ${agent.id}:`, error);
+        // Subprocess errors can contain command lines, account paths and conversation text.
+        console.warn(`[antigravity-auto-title] Could not ${stage}.`);
       }
     } finally {
       pending.delete(agent.id);

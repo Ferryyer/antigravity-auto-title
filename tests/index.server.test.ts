@@ -31,6 +31,22 @@ test("deriveInitialTitle normalizes first line up to 60 characters", () => {
   assert.equal(deriveInitialTitle("x".repeat(80)).length, 60);
 });
 
+test("input limits do not leave half of a supplementary character", () => {
+  const atLimit = (limit: number) => "中".repeat(limit - 1) + "𠮷" + "文";
+  const context = buildGeneratorContext({
+    currentTitle: "Working",
+    cwd: "D:\\example\\project",
+    originalGoal: atLimit(800),
+    recentUserEntries: [{ turnId: "t", text: atLimit(1200) }],
+    recentTurnsLimit: 1,
+  });
+  assert.equal(context.project_hint, "project");
+  assert.equal(deriveInitialTitle(atLimit(60)), "中".repeat(59));
+  assert.equal(context.original_goal, "中".repeat(799));
+  assert.equal(context.recent_turns[0].messages[0].text, "中".repeat(1199));
+  assert.equal(deriveInitialTitle("中".repeat(58) + "𠮷文"), "中".repeat(58) + "𠮷");
+});
+
 test("buildGeneratorContext slices recent turns and extracts project_hint basename", () => {
   const ctx = buildGeneratorContext({
     currentTitle: null,
@@ -262,6 +278,7 @@ async function runManagedTurn(options: {
   agentEdited?: boolean;
   workspaceEdited?: boolean;
   archiving?: boolean;
+  generatorFailure?: boolean;
 } = {}) {
   const previous = "🧩 Queue | Add retries";
   const next = "🧩 Queue | Test retries";
@@ -321,7 +338,10 @@ async function runManagedTurn(options: {
   };
   const handler = createAutoTitleHandler({
     config: resolveConfig({}, tmpdir(), tmpdir()),
-    runGenerator: async () => next,
+    runGenerator: async () => {
+      if (options.generatorFailure) throw new Error("marker from subprocess stderr");
+      return next;
+    },
     renameAgent: async () => { writes.push("agent"); },
   });
   await handler(
@@ -351,5 +371,22 @@ test("new activity, archive, edits and metadata changes stop a stale agent updat
     { archived: true }, { active: true }, { agentEdited: true }, { metadataChanged: true },
   ]) {
     assert.deepEqual(await runManagedTurn(options), [], JSON.stringify(options));
+  }
+});
+
+test("config and generator warnings contain no file paths or subprocess messages", async (t) => {
+  const notices: string[] = [];
+  t.mock.method(console, "warn", (...values: unknown[]) => notices.push(values.join(" ")));
+  const dir = mkdtempSync(join(tmpdir(), "marker-"));
+  try {
+    const cfg = join(dir, "invalid.json");
+    writeFileSync(cfg, "marker");
+    resolveConfig({ ANTIGRAVITY_AUTO_TITLE_CONFIG: cfg }, dir, dir);
+    assert.deepEqual(await runManagedTurn({ generatorFailure: true }), []);
+    assert.equal(notices.length, 2);
+    assert.match(notices[1], /generate a title/);
+    assert.doesNotMatch(notices.join(" "), /marker/);
+  } finally {
+    rmSync(dir, { recursive: true, force: true });
   }
 });

@@ -11,6 +11,7 @@ Optional JSON file at `~/.config/antigravity-auto-title/config.json` (override p
   "model": "gpt-4o-mini",
   "openai_base_url": "https://api.openai.com/v1",
   "recent_turns": 5,
+  "max_context_chars": 12000,
   "model_timeout_seconds": 18,
   "max_title_length": 48,
   "separator": " | ",
@@ -33,6 +34,8 @@ Optional JSON file at `~/.config/antigravity-auto-title/config.json` (override p
 | `ANTIGRAVITY_AUTO_TITLE_SEPARATOR` | `" \| "` | Supports `" \| "` or fullwidth `"｜"` |
 | `ANTIGRAVITY_AUTO_TITLE_PYTHON` | `python3` | Explicit Python 3.9+ interpreter |
 | `PASEO_BIN` / `PASEO_HOME` | `PATH` / `~/.paseo` | Paseo CLI binary and state root |
+
+The built-in generator caps the serialized model input at `max_context_chars` (1,000–30,000 characters, default 12,000). It reserves space for the original request and prioritizes the newest user messages. It removes source turn IDs and non-user messages. The current title, project hint and remaining text may still disclose sensitive information. Use `heuristic` to avoid model calls. Treat `--details` output as local data because a keep decision preserves the original title.
 
 ## Troubleshooting and Safety Guards
 

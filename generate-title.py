@@ -10,17 +10,17 @@ from __future__ import annotations
 import argparse
 import json
 import os
-from pathlib import Path
 import re
 import shutil
 import subprocess
 import sys
 import tempfile
 import time
-from typing import Any
 import unicodedata
 import urllib.error
 import urllib.request
+from pathlib import Path
+from typing import Any
 
 ALLOWED_EMOJIS = ("🎬", "🧩", "🔎", "📝", "📅", "🎨", "⚙️", "💬")
 
@@ -359,11 +359,9 @@ def _parse_bool(value: Any, name: str) -> bool:
 
 
 def _parse_int(value: Any, name: str, lower: int, upper: int) -> int:
-    if isinstance(value, bool):
-        raise ValueError(f"{name} must be an integer")
     parsed = int(value) if isinstance(value, str) else value
-    if not isinstance(parsed, int) or not lower <= parsed <= upper:
-        raise ValueError(f"{name} must be between {lower} and {upper}")
+    if isinstance(parsed, bool) or not isinstance(parsed, int) or not lower <= parsed <= upper:
+        raise ValueError(f"{name} must be an integer between {lower} and {upper}")
     return parsed
 
 
@@ -423,31 +421,60 @@ def strip_host_wrappers(text: str) -> str:
         "app-context",
         "skill",
     ):
-        text = re.sub(r"<" + tag + r"\b[^>]*>[\s\S]*?</" + tag + r">", "", text)
+        # The hook can clip a message inside a context block.
+        text = re.sub(rf"<{tag}\b[^>]*?/>", " ", text, flags=re.IGNORECASE)
+        text = re.sub(
+            rf"<{tag}\b[^>]*(?:>.*?(?:</{tag}\s*>|\Z)|\Z)", " ", text, flags=re.IGNORECASE | re.DOTALL
+        )
     request = re.search(r"(?m)^#{1,3}\s*My request:\s*\n", text)
     if request:
         text = text[request.end() :]
     return text.strip()
 
 
-def sanitize_text(text: str) -> str:
-    """Scrub URLs, emails, paths, and token-like secrets before generating titles."""
-    cleaned = strip_host_wrappers(text)
-    cleaned = re.sub(r"https?://\S+", "", cleaned)
-    cleaned = re.sub(r"\b[\w.+-]+@[\w-]+\.[\w.-]+\b", "", cleaned)
-    cleaned = re.sub(r"\b(?:sk|ghp|gho|ghu|ghs|xoxb|xoxp)-[A-Za-z0-9_-]{6,}\b", "", cleaned)
-    # Replace Unix home paths or deep absolute paths with just their trailing filename if meaningful.
-    def _path_basename(match: re.Match[str]) -> str:
-        tail = match.group(0).rstrip("/").rsplit("/", 1)[-1]
-        if tail and "." in tail and len(tail) <= 32:
-            return tail
-        return ""
+AUTH_HEADER = re.compile(r"""(?i)\b(?:authorization|cookie|set-cookie)["']?\s*[:=][^\r\n]*""")
+SECRET_NAME = r"(?:[a-z0-9]+[-_])*(?:(?:api|access|secret|private|auth)[-_]?key|token|password|passwd|secret|cookie)"
+ASSIGNED_SECRET = re.compile(
+    rf"""(?ix)(?<![\w-])(?:--{SECRET_NAME}(?:\s*=\s*|\s+)|{SECRET_NAME}["']?\s*[:=]\s*)"""
+    r"""(?:"[^"\r\n]*"?|'[^'\r\n]*'?|[^\s,;]+)"""
+)
+SECRET = re.compile(r"(?i)\b(?:bearer\s+\S+|(?:sk|gh[pousr]|github_pat|xox[baprs])[-_][\w-]{6,})")
+ADDRESS = re.compile(
+    r"""(?i)(?<![a-z0-9+.-])(?:[a-z][a-z0-9+.-]*://|www\.)[^\s<>"'\x60，。；？！]+"""
+    r"""|(?<![\w.+-])[\w.+-]+@[\w-]+(?:\.[\w-]+)*"""
+)
+QUOTED_PATH = re.compile(
+    r"""(?P<quote>["'\x60])(?:[A-Za-z]:|~|[\w.-]+)?[\\/][^\r\n]*?(?:(?P=quote)|$)""", re.MULTILINE
+)
+PATH_TOKEN = re.compile(
+    r"""(?<![\w./\\-])(?:[A-Za-z]:|~|[\w.-]+)?[\\/][^\s'"\x60<>|，。；？！]+"""
+)
 
-    cleaned = re.sub(r"(?:/Users|/home|/var|/tmp|/opt|/etc)/[^\s`'\"]+", _path_basename, cleaned)
-    cleaned = re.sub(r"[A-Za-z]:\\[^\s`'\"]+", "", cleaned)
-    cleaned = cleaned.replace("`", "").replace("@", "")
-    cleaned = re.sub(r"\s+", " ", cleaned).strip()
-    return cleaned
+
+def _redact(text: str, *, keep_filename: bool = False) -> str:
+    """Remove common private values before clipping a field or sending it to a backend."""
+    cleaned = strip_host_wrappers(re.sub(r"[\ud800-\udfff]", "", text))
+    for pattern in (AUTH_HEADER, ASSIGNED_SECRET, SECRET, ADDRESS):
+        cleaned = pattern.sub(" ", cleaned)
+
+    def path_replacement(match: re.Match[str]) -> str:
+        value = match[0]
+        term = value.strip("'\x60\".,:;!?()").casefold()
+        if term in {"ci/cd", "i/o", "a/b", "tcp/ip", "http/2", "http/3"}:
+            return value
+        tail = value.replace("\\", "/").rsplit("/", 1)[-1]
+        if keep_filename and len(tail) <= 32 and re.fullmatch(r"[\w.-]+\.[\w]+", tail):
+            return tail
+        return " "
+
+    cleaned = QUOTED_PATH.sub(path_replacement, cleaned)
+    cleaned = PATH_TOKEN.sub(path_replacement, cleaned)
+    return re.sub(r"\s+", " ", cleaned).strip()
+
+
+def sanitize_text(text: str) -> str:
+    """Allow short filenames in local text extraction, never a full path."""
+    return _redact(text, keep_filename=True).replace("\x60", "").replace("@", "").strip()
 
 
 def _has_extra_emoji(text: str) -> bool:
@@ -497,8 +524,9 @@ def validate_candidate(
     ):
         raise ValueError("Candidate fields have invalid types")
 
+    reason = _redact(candidate["reason"])[:300]
     if candidate["action"] == "keep":
-        return {"action": "keep", "title": current_title, "reason": candidate["reason"][:300]}
+        return {"action": "keep", "title": current_title, "reason": reason}
 
     title = candidate["title"]
     if title != title.strip() or not 4 <= len(title) <= max_length:
@@ -523,10 +551,10 @@ def validate_candidate(
     if re.search(r"[A-Za-z]:[\\/]|\\\\", title):
         raise ValueError("Title must not contain Windows paths")
     forbidden_substrings = ("\n", "\r", "`", "https://", "http://", "@", "/Users/", "/home/", "sk-")
-    if any(token in title for token in forbidden_substrings):
+    if _redact(title) != title or any(token in title for token in forbidden_substrings):
         raise ValueError("Title contains forbidden formatting or private information")
 
-    return {"action": "rename", "title": title, "reason": candidate["reason"][:300]}
+    return {"action": "rename", "title": title, "reason": reason}
 
 
 def is_valid_title(
@@ -782,6 +810,7 @@ def _extract_object_and_goal(
     if verb and rest_no_articles:
         remainder = re.sub(re.escape(obj), "", rest_no_articles, count=1, flags=re.IGNORECASE).strip(" ,:;-")
         remainder = re.sub(r"^(?:for|in|on|of|to|with)\s+", "", remainder, flags=re.IGNORECASE).strip()
+        remainder = re.sub(r"(?:^|\s+)(?:for|in|on|of|to|with)$", "", remainder, flags=re.IGNORECASE)
         if remainder and len(remainder.split()) <= 4:
             goal = f"{verb} {remainder}"
         else:
@@ -885,6 +914,8 @@ def heuristic_generate_title(context: dict[str, Any], config: dict[str, Any]) ->
 
 
 def _strip_json_fences(raw: str) -> str:
+    if not isinstance(raw, str):
+        raise TypeError("Expected a string response")
     text = raw.strip()
     fence = re.match(r"^```(?:json)?\s*([\s\S]*?)\s*```$", text, re.IGNORECASE)
     return fence.group(1).strip() if fence else text
@@ -899,6 +930,22 @@ def _build_chat_url(base_url: str) -> str:
 
 def render_system_prompt(config: dict[str, Any]) -> str:
     return SYSTEM_PROMPT.replace("{max_title_length}", str(config["max_title_length"]))
+
+
+def _model_decision(parsed: Any, context: dict[str, Any], config: dict[str, Any]) -> dict[str, str]:
+    if not isinstance(parsed, dict) or not isinstance(parsed.get("title"), str):
+        raise GeneratorError("Invalid model decision")
+    key = config.get("openai_api_key")
+    if key and (key in parsed["title"] or key in str(parsed.get("reason", ""))):
+        raise ValueError("Unexpected private value in model output")
+    normalized = normalize_candidate(parsed, separator=config["separator"])
+    normalized = normalize_project_prefix(normalized, context, separator=config["separator"])
+    return validate_candidate(
+        normalized,
+        str(context.get("current_title", "") or ""),
+        separator=config["separator"],
+        max_length=config["max_title_length"],
+    )
 
 
 def call_openai_compatible(
@@ -919,13 +966,7 @@ def call_openai_compatible(
             {"role": "system", "content": prompt},
             {
                 "role": "user",
-                "content": json.dumps(
-                    {
-                        "separator": config["separator"],
-                        **context,
-                    },
-                    ensure_ascii=False,
-                ),
+                "content": context_json(context, config),
             },
         ],
     }
@@ -950,14 +991,7 @@ def call_openai_compatible(
     except (KeyError, IndexError, TypeError, ValueError) as exc:
         raise GeneratorError(f"Invalid response payload from OpenAI-compatible endpoint: {exc}") from exc
 
-    normalized = normalize_candidate(parsed, separator=config["separator"])
-    normalized = normalize_project_prefix(normalized, context, separator=config["separator"])
-    return validate_candidate(
-        normalized,
-        str(context.get("current_title", "") or ""),
-        separator=config["separator"],
-        max_length=config["max_title_length"],
-    )
+    return _model_decision(parsed, context, config)
 
 
 def find_codex(explicit: str | None = None) -> str | None:
@@ -1039,10 +1073,11 @@ def call_codex_cli(
         try:
             proc = subprocess.run(
                 args,
-                input=json.dumps({"separator": config["separator"], **context}, ensure_ascii=False),
+                input=context_json(context, config),
                 capture_output=True,
                 encoding="utf-8",
                 env=env,
+                check=False,
                 timeout=max(1.0, timeout),
                 **kwargs,
             )
@@ -1057,41 +1092,78 @@ def call_codex_cli(
         except (ValueError, OSError) as exc:
             raise GeneratorError(f"codex CLI produced invalid JSON: {exc}") from exc
 
-    normalized = normalize_candidate(parsed, separator=config["separator"])
-    normalized = normalize_project_prefix(normalized, context, separator=config["separator"])
-    return validate_candidate(
-        normalized,
-        str(context.get("current_title", "") or ""),
-        separator=config["separator"],
-        max_length=config["max_title_length"],
-    )
+    return _model_decision(parsed, context, config)
+
+
+def context_json(context: dict[str, Any], config: dict[str, Any]) -> str:
+    """Both model backends use this exact serialized user message."""
+    return json.dumps({"separator": config["separator"], **context}, ensure_ascii=False, separators=(",", ":"))
+
+
+def _fit_json(text: str, budget: int) -> str:
+    """Fit a string into the remaining characters, including JSON escapes but not its quotes."""
+    if len(json.dumps(text, ensure_ascii=False)) - 2 <= budget:
+        return text.rstrip()
+    lo, hi = 0, min(len(text), budget)
+    while lo < hi:
+        mid = (lo + hi + 1) // 2
+        if len(json.dumps(text[:mid], ensure_ascii=False)) - 2 <= budget:
+            lo = mid
+        else:
+            hi = mid - 1
+    return text[:lo].rstrip()
 
 
 def trim_context(context: dict[str, Any], config: dict[str, Any]) -> dict[str, Any]:
-    """Slice recent_turns and enforce max_context_chars budget."""
-    recent_turns = list(context.get("recent_turns") or [])[-config["recent_turns"] :]
+    """Keep only filtered user text and spend the remaining budget on the newest messages."""
     budget = config["max_context_chars"]
-    original_goal = str(context.get("original_goal", "") or "")[:800]
-    msg_count = sum(len(t.get("messages") or []) for t in recent_turns)
-    per_msg = max(200, (budget - 1500) // max(1, msg_count))
-    trimmed_turns = []
-    for turn in recent_turns:
-        msgs = []
-        for msg in turn.get("messages") or []:
-            msgs.append(
-                {
-                    "role": msg.get("role", "user"),
-                    "text": str(msg.get("text", ""))[: min(per_msg, 1200)],
-                }
-            )
-        trimmed_turns.append({"id": turn.get("id", ""), "messages": msgs})
+    recent_turns = context.get("recent_turns") or []
+    if not isinstance(recent_turns, list):
+        raise TypeError("Expected a list of turns")
+    recent_turns = recent_turns[-config["recent_turns"] :]
 
-    return {
-        "current_title": str(context.get("current_title", "") or ""),
-        "project_hint": str(context.get("project_hint", "") or "")[:64],
-        "original_goal": original_goal,
-        "recent_turns": trimmed_turns,
+    def clean(value: Any) -> str:
+        if not isinstance(value, str):
+            return ""
+        key = config.get("openai_api_key")
+        if isinstance(key, str) and key:
+            value = value.replace(key, " ")
+        return _redact(value)
+
+    trimmed: dict[str, Any] = {
+        "current_title": clean(context.get("current_title"))[:80],
+        "project_hint": clean(context.get("project_hint"))[:64],
+        "original_goal": "",
+        "recent_turns": [],
     }
+    room = budget - len(context_json(trimmed, config))
+    if recent_turns:
+        room = min(room, budget // 2)
+    trimmed["original_goal"] = _fit_json(clean(context.get("original_goal"))[:800], room)
+
+    # Preserve chronological order without exposing source IDs or non-user messages.
+    for turn in reversed(recent_turns):
+        if not isinstance(turn, dict) or not isinstance(turn.get("messages"), list):
+            continue
+        messages: list[dict[str, str]] = []
+        for msg in reversed(turn["messages"]):
+            if not isinstance(msg, dict) or msg.get("role") != "user":
+                continue
+            text = clean(msg.get("text"))[:1200]
+            if not text:
+                continue
+            if not messages:
+                trimmed["recent_turns"].insert(0, {"messages": messages})
+            messages.insert(0, {"role": "user", "text": ""})
+            room = budget - len(context_json(trimmed, config))
+            clipped = _fit_json(text, room)
+            if not clipped:
+                messages.pop(0)
+                if not messages:
+                    trimmed["recent_turns"].pop(0)
+                return trimmed
+            messages[0]["text"] = clipped
+    return trimmed
 
 
 def generate_title_decision(
@@ -1101,7 +1173,14 @@ def generate_title_decision(
     if not config["enabled"] or config["backend"] == "off":
         return {"action": "keep", "title": str(context.get("current_title", "") or ""), "reason": "disabled"}
 
-    trimmed = trim_context(context, config)
+    decision = _decide(trim_context(context, config), config)
+    if decision["action"] == "keep":
+        # Keep the exact local title. Its filtered prompt copy is never a replacement.
+        decision["title"] = str(context.get("current_title", "") or "")
+    return decision
+
+
+def _decide(trimmed: dict[str, Any], config: dict[str, Any]) -> dict[str, str]:
     if is_trivial_context(trimmed):
         return {
             "action": "keep",
@@ -1132,7 +1211,10 @@ def generate_title_decision(
                     raise
 
     if backend == "heuristic" or config["fallback_heuristic"]:
-        return heuristic_generate_title(trimmed, config)
+        try:
+            return heuristic_generate_title(trimmed, config)
+        except ValueError:
+            return {"action": "keep", "title": trimmed["current_title"], "reason": "No valid title candidate"}
 
     return {"action": "keep", "title": trimmed["current_title"], "reason": "No backend available"}
 
@@ -1153,12 +1235,18 @@ def main(argv: list[str] | None = None) -> int:
     )
     args = parser.parse_args(argv)
 
-    context = json.load(sys.stdin)
-    config = load_config(args.config)
-    if args.backend:
-        config["backend"] = args.backend
-
-    decision = generate_title_decision(context, config)
+    try:
+        context = json.load(sys.stdin)
+        if not isinstance(context, dict):
+            raise TypeError("Expected a conversation object")
+        config = load_config(args.config)
+        if args.backend:
+            config["backend"] = args.backend
+        decision = generate_title_decision(context, config)
+    except (OSError, ValueError, TypeError, GeneratorError):
+        # Transport and parser exceptions can include paths, command lines and response text.
+        print("Title generation failed. Check the input JSON, configuration and backend.", file=sys.stderr)
+        return 1
     if args.details:
         print(json.dumps(decision, ensure_ascii=False))
     else:
