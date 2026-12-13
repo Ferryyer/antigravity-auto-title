@@ -8,6 +8,7 @@ Uses only the Python standard library.
 from __future__ import annotations
 
 import argparse
+import http.client
 import json
 import os
 import re
@@ -17,10 +18,9 @@ import sys
 import tempfile
 import time
 import unicodedata
-import urllib.error
 import urllib.request
 from pathlib import Path
-from typing import Any
+from typing import Any, BinaryIO
 
 ALLOWED_EMOJIS = ("🎬", "🧩", "🔎", "📝", "📅", "🎨", "⚙️", "💬")
 
@@ -932,11 +932,43 @@ def render_system_prompt(config: dict[str, Any]) -> str:
     return SYSTEM_PROMPT.replace("{max_title_length}", str(config["max_title_length"]))
 
 
+MAX_REPLY_BYTES = 64 * 1024
+
+
+def _read_reply(stream: BinaryIO, content_length: str | None = None) -> str:
+    expected = None
+    if content_length is not None:
+        content_length = content_length.strip()
+        if not content_length.isdecimal():
+            raise GeneratorError("Invalid response length")
+        digits = content_length.lstrip("0") or "0"
+        if len(digits) > len(str(MAX_REPLY_BYTES)):
+            raise GeneratorError("Model response too large")
+        expected = int(digits)
+        if expected > MAX_REPLY_BYTES:
+            raise GeneratorError("Model response too large")
+
+    raw = stream.read(MAX_REPLY_BYTES + 1)
+    if len(raw) > MAX_REPLY_BYTES:
+        raise GeneratorError("Model response too large")
+    # HTTPResponse.read(n) may return early without raising IncompleteRead.
+    if expected is not None and len(raw) != expected:
+        raise GeneratorError("Incomplete model response")
+    return raw.decode("utf-8")
+
+
+def _remaining(deadline: float) -> float:
+    remaining = deadline - time.monotonic()
+    if remaining <= 0:
+        raise GeneratorError("Model time budget exhausted")
+    return remaining
+
+
 def _model_decision(parsed: Any, context: dict[str, Any], config: dict[str, Any]) -> dict[str, str]:
-    if not isinstance(parsed, dict) or not isinstance(parsed.get("title"), str):
+    if not isinstance(parsed, dict) or not all(isinstance(parsed.get(k), str) for k in ("title", "reason")):
         raise GeneratorError("Invalid model decision")
     key = config.get("openai_api_key")
-    if key and (key in parsed["title"] or key in str(parsed.get("reason", ""))):
+    if key and (key in parsed["title"] or key in parsed["reason"]):
         raise ValueError("Unexpected private value in model output")
     normalized = normalize_candidate(parsed, separator=config["separator"])
     normalized = normalize_project_prefix(normalized, context, separator=config["separator"])
@@ -949,7 +981,7 @@ def _model_decision(parsed: Any, context: dict[str, Any], config: dict[str, Any]
 
 
 def call_openai_compatible(
-    context: dict[str, Any], config: dict[str, Any], timeout: float
+    context: dict[str, Any], config: dict[str, Any], *, deadline: float
 ) -> dict[str, str]:
     """Call an OpenAI-compatible Chat Completions endpoint using urllib."""
     api_key = config.get("openai_api_key")
@@ -980,16 +1012,12 @@ def call_openai_compatible(
         method="POST",
     )
     try:
-        with urllib.request.urlopen(req, timeout=max(1.0, timeout)) as resp:
-            body = json.loads(resp.read().decode("utf-8"))
-    except (urllib.error.URLError, TimeoutError, ValueError, OSError) as exc:
-        raise GeneratorError(f"OpenAI-compatible request failed: {exc}") from exc
-
-    try:
+        with urllib.request.urlopen(req, timeout=_remaining(deadline)) as resp:
+            body = json.loads(_read_reply(resp, resp.getheader("Content-Length")))
         content = body["choices"][0]["message"]["content"]
         parsed = json.loads(_strip_json_fences(content))
-    except (KeyError, IndexError, TypeError, ValueError) as exc:
-        raise GeneratorError(f"Invalid response payload from OpenAI-compatible endpoint: {exc}") from exc
+    except (OSError, http.client.HTTPException, KeyError, IndexError, TypeError, ValueError, RecursionError) as exc:
+        raise GeneratorError("OpenAI-compatible request or response failed") from exc
 
     return _model_decision(parsed, context, config)
 
@@ -1008,7 +1036,7 @@ def find_codex(explicit: str | None = None) -> str | None:
 
 
 def call_codex_cli(
-    binary: str, context: dict[str, Any], config: dict[str, Any], timeout: float
+    binary: str, context: dict[str, Any], config: dict[str, Any], *, deadline: float
 ) -> dict[str, str]:
     """Run an isolated ephemeral `codex exec` call to propose a structured title."""
     prompt = render_system_prompt(config)
@@ -1074,23 +1102,25 @@ def call_codex_cli(
             proc = subprocess.run(
                 args,
                 input=context_json(context, config),
-                capture_output=True,
+                stdout=subprocess.DEVNULL,
+                stderr=subprocess.DEVNULL,
                 encoding="utf-8",
                 env=env,
                 check=False,
-                timeout=max(1.0, timeout),
+                timeout=_remaining(deadline),
                 **kwargs,
             )
         except (subprocess.TimeoutExpired, OSError) as exc:
-            raise GeneratorError(f"codex CLI execution failed: {exc}") from exc
+            raise GeneratorError("codex CLI execution failed") from exc
 
         if proc.returncode != 0 or not output_file.exists():
             raise GeneratorError("codex CLI returned non-zero status or missing output")
 
         try:
-            parsed = json.loads(_strip_json_fences(output_file.read_text(encoding="utf-8")))
-        except (ValueError, OSError) as exc:
-            raise GeneratorError(f"codex CLI produced invalid JSON: {exc}") from exc
+            with output_file.open("rb") as stream:
+                parsed = json.loads(_strip_json_fences(_read_reply(stream)))
+        except (ValueError, OSError, RecursionError) as exc:
+            raise GeneratorError("codex CLI produced invalid JSON") from exc
 
     return _model_decision(parsed, context, config)
 
@@ -1191,24 +1221,27 @@ def _decide(trimmed: dict[str, Any], config: dict[str, Any]) -> dict[str, str]:
     backend = config["backend"]
     deadline = time.monotonic() + config["model_timeout_seconds"]
 
-    def _remaining() -> float:
-        return max(1.0, deadline - time.monotonic())
-
     if backend in ("openai", "auto") and config.get("openai_api_key"):
         try:
-            return call_openai_compatible(trimmed, config, _remaining())
+            decision = call_openai_compatible(trimmed, config, deadline=deadline)
+            # Socket timeouts apply to individual operations. Discard late results.
+            _remaining(deadline)
+            return decision
         except (GeneratorError, ValueError):
             if backend == "openai" and not config["fallback_heuristic"]:
                 raise
 
-    if backend in ("codex", "auto"):
+    if backend in ("codex", "auto") and time.monotonic() < deadline:
         codex_bin = find_codex(config.get("codex_bin"))
         if codex_bin:
             try:
-                return call_codex_cli(codex_bin, trimmed, config, _remaining())
-            except (GeneratorError, ValueError):
+                decision = call_codex_cli(codex_bin, trimmed, config, deadline=deadline)
+                _remaining(deadline)
+                return decision
+            except (GeneratorError, OSError, ValueError) as exc:
+                # Creating the isolated work directory and schema also require I/O.
                 if backend == "codex" and not config["fallback_heuristic"]:
-                    raise
+                    raise GeneratorError("codex CLI failed") from exc
 
     if backend == "heuristic" or config["fallback_heuristic"]:
         try:

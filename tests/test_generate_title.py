@@ -1,3 +1,4 @@
+import http.client
 import importlib.util
 import io
 import json
@@ -176,10 +177,12 @@ class OutboundContextTests(unittest.TestCase):
         cfg = {**gt.DEFAULT_CONFIG, "backend": "openai", "openai_api_key": "placeholder"}
         context = {"original_goal": "Fix token expiry in auth-service"}
         for value in ([], None, {"action": "rename", "title": 123, "reason": "test"},
+                      {"action": "keep", "title": "", "reason": []},
                       {"action": "rename", "title": "🧩 App | Read /mnt/marker", "reason": "test"},
                       {"action": "rename", "title": "🧩 App | Read placeholder", "reason": "test"}):
             response = mock.MagicMock()
             body = {"choices": [{"message": {"content": json.dumps(value)}}]}
+            response.__enter__.return_value.getheader.return_value = None
             response.__enter__.return_value.read.return_value = json.dumps(body).encode()
             with self.subTest(value=value), mock.patch("urllib.request.urlopen", return_value=response):
                 decision = gt.generate_title_decision(context, cfg)
@@ -266,6 +269,132 @@ class OutboundContextTests(unittest.TestCase):
                 self.assertLessEqual(len(data), cfg["max_context_chars"])
                 data.encode("utf-8")
                 self.assertIn("Fix queues", data)
+
+
+class BackendFailureTests(unittest.TestCase):
+    def setUp(self):
+        self.context = {"original_goal": "Fix token expiry in auth-service", "current_title": "Original"}
+        self.config = {**gt.DEFAULT_CONFIG, "openai_api_key": "placeholder", "model_timeout_seconds": 3}
+        self.reply = json.dumps({"action": "keep", "title": "", "reason": "已有标题"}, ensure_ascii=False)
+        self.body = json.dumps({"choices": [{"message": {"content": self.reply}}]}, ensure_ascii=False).encode()
+        self.limit = 64 * 1024
+
+    def http(self, response, **settings):
+        config = dict(self.config, backend="openai", **settings)
+        with mock.patch("urllib.request.urlopen", side_effect=[response]):
+            return gt.generate_title_decision(self.context, config)
+
+    def test_http_size_is_counted_in_bytes_with_or_without_content_length(self):
+        for size in (self.limit, self.limit + 1):
+            for declared in (None, str(size)):
+                response = mock.MagicMock()
+                stream = response.__enter__.return_value
+                stream.getheader.return_value = declared
+                stream.read.side_effect = io.BytesIO(self.body.ljust(size)).read
+                with self.subTest(size=size, declared=declared):
+                    self.assertEqual(self.http(response)["action"], "keep" if size == self.limit else "rename")
+                    if declared and size > self.limit:
+                        stream.read.assert_not_called()
+                    else:
+                        stream.read.assert_called_once_with(self.limit + 1)
+
+    def test_truncated_http_even_with_a_valid_json_prefix_falls_back(self):
+        # A sized read can return a short body instead of raising IncompleteRead.
+        wire = b"HTTP/1.1 200 OK\r\nContent-Length: %d\r\n\r\n" % (len(self.body) + 1) + self.body
+        sock = mock.Mock()
+        sock.makefile.return_value = io.BytesIO(wire)
+        response = http.client.HTTPResponse(sock)
+        response.begin()
+        for failure in (response, http.client.IncompleteRead(b"partial"), http.client.BadStatusLine("marker")):
+            self.assertEqual(self.http(failure)["title"], "🧩 auth-service | Fix token expiry")
+        self.assertTrue(response.closed)
+
+    def test_deep_json_and_invalid_utf8_follow_the_failure_policy(self):
+        response = mock.MagicMock()
+        stream = response.__enter__.return_value
+        stream.getheader.return_value = None
+        stream.read.return_value = b"\xff"
+        self.assertEqual(self.http(response)["action"], "rename")
+        stream.read.return_value = self.body
+        with mock.patch("json.loads", side_effect=RecursionError):
+            self.assertEqual(self.http(response)["action"], "rename")
+        with self.assertRaises(gt.GeneratorError) as error:
+            self.http(http.client.BadStatusLine("marker"), fallback_heuristic=False)
+        self.assertNotIn("marker", str(error.exception))
+
+    def test_codex_reads_only_the_bounded_last_message(self):
+        for size in (self.limit, self.limit + 1):
+            def run(args, size=size, **kwargs):
+                self.assertEqual(kwargs["stdout"], gt.subprocess.DEVNULL)
+                self.assertEqual(kwargs["stderr"], gt.subprocess.DEVNULL)
+                output = Path(args[args.index("--output-last-message") + 1])
+                output.write_bytes(self.reply.encode().ljust(size))
+                return mock.Mock(returncode=0)
+
+            with self.subTest(size=size), mock.patch.object(gt, "find_codex", return_value="mock"), \
+                    mock.patch("subprocess.run", side_effect=run):
+                decision = gt.generate_title_decision(self.context, dict(self.config, backend="codex"))
+                self.assertEqual(decision["action"], "keep" if size == self.limit else "rename")
+
+    def test_codex_timeout_and_unavailable_temp_directory_respect_fallback(self):
+        config = dict(self.config, backend="codex")
+        timeout = gt.subprocess.TimeoutExpired("marker", 3)
+        with mock.patch.object(gt, "find_codex", return_value="mock"), \
+                mock.patch("subprocess.run", side_effect=timeout) as cli:
+            self.assertEqual(gt.generate_title_decision(self.context, config)["action"], "rename")
+            cli.assert_called_once()
+            with mock.patch("tempfile.TemporaryDirectory", side_effect=OSError("marker")):
+                self.assertEqual(gt.generate_title_decision(self.context, config)["action"], "rename")
+                with self.assertRaises(gt.GeneratorError) as error:
+                    gt.generate_title_decision(self.context, dict(config, fallback_heuristic=False))
+                self.assertNotIn("marker", str(error.exception))
+            cli.assert_called_once()
+
+    def test_exhausted_budget_skips_codex_and_rejects_late_success(self):
+        for success in (True, False):
+            def http_request(*args, success=success, **kwargs):
+                clock.return_value += 3
+                if not success:
+                    raise TimeoutError
+                response = mock.MagicMock()
+                stream = response.__enter__.return_value
+                stream.getheader.return_value = None
+                stream.read.return_value = self.body
+                return response
+
+            with self.subTest(success=success), mock.patch("time.monotonic", return_value=100) as clock, \
+                    mock.patch("urllib.request.urlopen", side_effect=http_request), \
+                    mock.patch.object(gt, "find_codex", return_value="mock") as lookup, \
+                    mock.patch("subprocess.run", side_effect=OSError) as run:
+                self.assertEqual(gt.generate_title_decision(self.context, self.config)["action"], "rename")
+                lookup.assert_not_called()
+                run.assert_not_called()
+
+    def test_codex_receives_only_the_fraction_left_after_lookup(self):
+        def lookup(_binary):
+            clock.return_value += 0.25
+            return "mock"
+
+        def request(*args, **kwargs):
+            self.assertEqual(kwargs["timeout"], 3)
+            clock.return_value += 2.5
+            raise OSError
+
+        def run(args, **kwargs):
+            clock.return_value += kwargs["timeout"]
+            output = Path(args[args.index("--output-last-message") + 1])
+            output.write_text(self.reply, encoding="utf-8")
+            return mock.Mock(returncode=0)
+
+        with mock.patch("time.monotonic", return_value=100) as clock, \
+                mock.patch("urllib.request.urlopen", side_effect=request), \
+                mock.patch.object(gt, "find_codex", side_effect=lookup), \
+                mock.patch("subprocess.run", side_effect=run) as cli:
+            config = dict(self.config, fallback_heuristic=False)
+            result = gt.generate_title_decision(self.context, config)
+            self.assertEqual(cli.call_args.kwargs["timeout"], 0.25)
+            self.assertEqual(result["title"], "Original")
+            self.assertEqual(result["reason"], "No backend available")
 
 
 class HeuristicAndBackendTests(unittest.TestCase):
@@ -375,8 +504,11 @@ class HeuristicAndBackendTests(unittest.TestCase):
             def __exit__(self, *args):
                 return False
 
-            def read(self):
-                return json.dumps(payload).encode("utf-8")
+            def getheader(self, name):
+                return None
+
+            def read(self, size):
+                return json.dumps(payload).encode("utf-8")[:size]
 
         ctx = {
             "current_title": "Compare vector databases",

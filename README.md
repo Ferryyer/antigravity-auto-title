@@ -121,6 +121,25 @@ Create `~/.config/antigravity-auto-title/config.json` (optional — all settings
 | `PASEO_BIN` | Explicit path to `paseo` CLI binary | Auto-detected from `PATH` |
 | `PASEO_HOME` | Paseo state home directory | `~/.paseo` |
 
+## Model limits / 模型限制
+
+The HTTP response body and the Codex final message each have a 64 KiB limit.
+The generator discards CLI logs. In `auto` mode, both model attempts share
+`model_timeout_seconds`. A failed HTTP call leaves only the unused time for
+Codex. The generator ignores late replies and falls back to local rules if
+`fallback_heuristic` is enabled. With that option off, exhausted automatic
+attempts leave the title alone. A failed explicitly selected model can return
+an error.
+
+HTTP timeouts apply to individual blocking operations. A slow stream can
+take longer than the budget. The Node hook has a separate subprocess timeout
+of at most 28 seconds. Allow room for startup and fallback, for example
+`ANTIGRAVITY_AUTO_TITLE_TIMEOUT=18` and `ANTIGRAVITY_AUTO_TITLE_TIMEOUT_MS=22000`.
+
+HTTP 响应体和 Codex 最后一条消息分别限 64 KiB。自动模式下两次模型尝试共用时间预算。
+超时结果会被丢弃，时间用完后不再启动下一个模型。默认改用本地规则，关闭回退时自动模式保留原标题。
+网络超时针对单次阻塞操作，慢速传输可能超过总预算。Node 最多等待 28 秒，配置时请给启动与回退留出余量。
+
 ## How Manual Titles Are Protected
 
 Paseo does not expose an explicit "manual vs. automatic" title flag. The plugin checks the following before updating a title.

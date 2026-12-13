@@ -51,7 +51,7 @@ node --test tests/index.server.test.ts
 | Several turns finish while one title is pending | Only one verified later completion waits per agent. Its own cancellation signal and fresh timeline decide whether work continues. Ignore late duplicates. Do not write a stale title by hand. |
 | Live refresh detects archived agent, active turn, new user message, or changed title | Concurrency guard triggered while generator was in flight; abort rename silently and let the newer turn's completion hook run cleanly. |
 | Agent title changes but workspace title stays the same | A shared workspace, incomplete member list, stale agent snapshot or manually edited workspace title prevents synchronization. Leave the workspace title alone. |
-| OpenAI HTTP failure / missing `OPENAI_API_KEY` or `codex` timeout | Under `backend: "auto"`, generator falls back along `openai → codex → heuristic` automatically; check `ANTIGRAVITY_AUTO_TITLE_TIMEOUT` (`3`–`60`s) and `ANTIGRAVITY_AUTO_TITLE_TIMEOUT_MS` (`3000`–`28000`ms) if model calls time out repeatedly. |
+| HTTP or Codex CLI failure | In `auto` mode both models share one budget. Codex runs only if time remains. Late, incomplete or oversized replies (over 64 KiB) use the next available option. Local fallback requires `fallback_heuristic`. |
 
 ## Hard Guardrails
 

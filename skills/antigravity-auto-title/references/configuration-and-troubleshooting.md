@@ -28,7 +28,7 @@ Optional JSON file at `~/.config/antigravity-auto-title/config.json` (override p
 | `ANTIGRAVITY_AUTO_TITLE_MODEL` | `gpt-4o-mini` | Model ID passed to OpenAI-compatible API or `codex exec` |
 | `OPENAI_API_KEY` / `OPENAI_BASE_URL` | — / `https://api.openai.com/v1` | Required only for the `openai` HTTP backend; never commit keys to `config.json` in Git |
 | `CODEX_BIN` | Auto-detected | Explicit path to `codex` CLI binary |
-| `ANTIGRAVITY_AUTO_TITLE_TIMEOUT` | `18` | Clamped to `3`–`60` seconds for Python model calls |
+| `ANTIGRAVITY_AUTO_TITLE_TIMEOUT` | `18` | Integer from `3` to `60` seconds shared by both models |
 | `ANTIGRAVITY_AUTO_TITLE_TIMEOUT_MS` | `22000` | Clamped to `3000`–`28000` ms for Node subprocess execution |
 | `ANTIGRAVITY_AUTO_TITLE_RECENT_TURNS` | `5` | Clamped to `1`–`10` user/assistant turns sent to the generator |
 | `ANTIGRAVITY_AUTO_TITLE_SEPARATOR` | `" \| "` | Supports `" \| "` or fullwidth `"｜"` |
@@ -44,6 +44,6 @@ The built-in generator caps the serialized model input at `max_context_chars` (1
    - Verify the agent provider belongs to Antigravity and `ANTIGRAVITY_AUTO_TITLE_ENABLED` is not `false`.
 2. **Subprocess timeout or `paseo` binary not found**:
    - Daemonized Paseo servers may run with a minimal `PATH`. Set `PASEO_BIN` and `ANTIGRAVITY_AUTO_TITLE_PYTHON` in the Paseo server environment if binaries live outside `/usr/local/bin` or `/opt/homebrew/bin`.
-   - Keep `ANTIGRAVITY_AUTO_TITLE_TIMEOUT_MS` at least 3–4 seconds larger than `ANTIGRAVITY_AUTO_TITLE_TIMEOUT * 1000` so Python can fall back cleanly to `heuristic` before Node kills the subprocess.
+   - Allow time for startup and fallback. Try 18 seconds for Python and 22,000 ms for Node. Node waits up to 28,000 ms, so longer Python budgets can lose the chance to fall back. HTTP timeouts apply per blocking operation. Replies arriving after the shared deadline are ignored.
 3. **Title rejected by format validator**:
-   - Generated candidates must start with one of the 8 category emojis (`🎬`, `🧩`, `🔎`, `🎨`, `📝`, `📅`, `⚙️`, `💬`), contain exactly one separator between `<Object>` and `<Ongoing Goal>`, stay within `max_title_length`, and strip raw filesystem paths or URLs. Invalid LLM outputs automatically fall back to `heuristic` when `fallback_heuristic` is `true`.
+   - Generated candidates must start with one of the 8 category emojis (`🎬`, `🧩`, `🔎`, `🎨`, `📝`, `📅`, `⚙️`, `💬`), contain exactly one separator between `<Object>` and `<Ongoing Goal>`, stay within `max_title_length`, and strip raw filesystem paths or URLs. The generator accepts at most 64 KiB for the full HTTP body or the Codex last message. In `auto` mode, an invalid response can try the next model if time remains. Local fallback requires `fallback_heuristic` to be `true`.
