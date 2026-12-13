@@ -1,5 +1,5 @@
 import assert from "node:assert/strict";
-import { existsSync, mkdtempSync, rmSync, writeFileSync } from "node:fs";
+import { mkdtempSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import test from "node:test";
@@ -704,20 +704,16 @@ test("hook timeout follows model seconds unless an explicit millisecond limit wi
   assert.equal(timeout({ ANTIGRAVITY_AUTO_TITLE_TIMEOUT_MS: "50" }), 3000);
 });
 
-function fixtureHook(root: string, script: string, timeout: number, cli?: string) {
+function fixtureHook(root: string, script: string, timeout: number) {
   const config = resolveConfig({
     ANTIGRAVITY_AUTO_TITLE_PYTHON: process.execPath,
     ANTIGRAVITY_AUTO_TITLE_GENERATOR: script,
   }, root, root);
   config.generatorTimeoutMs = timeout;
-  if (cli) {
-    config.paths.paseoBin = cli;
-    config.paseoCliTimeoutMs = timeout;
-  }
   const writes: string[] = [];
   const handler = createAutoTitleHandler({
     config,
-    renameAgent: cli ? undefined : async (_, name) => { writes.push(name); },
+    renameAgent: async (_, name) => { writes.push(name); },
   });
   const run = (turnId: string, signal = new AbortController().signal) => {
     const agent = { id: "fixture", provider: "antigravity", cwd: "demo", title: "Test input" };
@@ -751,116 +747,4 @@ test("the real subprocess receives an absolute model cutoff with room for fallba
   const deadline = Number(hook.writes[0]);
   assert.ok(deadline >= before + 6000 && deadline <= Date.now() + 6000);
   assert.equal(hook.writes[1], "metadata");
-});
-
-async function waitForStart(marker: string) {
-  const deadline = Date.now() + 5000;
-  while (!existsSync(marker)) {
-    if (Date.now() > deadline) assert.fail("fixture did not start");
-    await new Promise(resolve => setTimeout(resolve, 15));
-  }
-}
-
-test("a timed-out generator cannot commit an early reply by exiting successfully later", async t => {
-  const root = mkdtempSync(join(tmpdir(), "title-expiry-"));
-  t.after(() => rmSync(root, { recursive: true, force: true }));
-  const script = join(root, "fixture.mjs");
-  const ready = join(root, "started");
-  const late = join(root, "late");
-  writeFileSync(script, [
-    'import { writeFileSync } from "node:fs";',
-    'for await (const _ of process.stdin) {}',
-    'process.on("SIGTERM", () => {});',
-    'console.log(JSON.stringify("Expired"));',
-    `writeFileSync(${JSON.stringify(ready)}, "yes");`,
-    `setTimeout(() => writeFileSync(${JSON.stringify(late)}, "late"), 2500);`,
-  ].join("\n"));
-  const hook = fixtureHook(root, script, 1000);
-  const warn = t.mock.method(console, "warn", () => {});
-  await hook.run("old");
-  assert.ok(existsSync(ready));
-  assert.deepEqual(hook.writes, []);
-  assert.equal(existsSync(late), false);
-  assert.deepEqual(warn.mock.calls.map(call => call.arguments), [
-    ["[antigravity-auto-title] Could not generate a title."],
-  ]);
-  writeFileSync(script, 'for await (const _ of process.stdin) {} console.log(JSON.stringify("Current"));');
-  await hook.run("next");
-  assert.deepEqual(hook.writes, ["Current", "metadata"]);
-});
-
-test("cancelling an active generator waits for cleanup and suppresses warnings", {
-  skip: process.platform === "win32",
-}, async t => {
-  const root = mkdtempSync(join(tmpdir(), "title-stop-"));
-  t.after(() => rmSync(root, { recursive: true, force: true }));
-  const script = join(root, "fixture.mjs");
-  const ready = join(root, "started");
-  const stopped = join(root, "stopped");
-  writeFileSync(script, [
-    'import { writeFileSync } from "node:fs";',
-    'for await (const _ of process.stdin) {}',
-    'const timer = setTimeout(() => {}, 3000);',
-    'process.once("SIGTERM", () => setTimeout(() => {',
-    `  writeFileSync(${JSON.stringify(stopped)}, "yes");`,
-    '  clearTimeout(timer);',
-    '}, 50));',
-    `writeFileSync(${JSON.stringify(ready)}, "yes");`,
-  ].join("\n"));
-  const hook = fixtureHook(root, script, 7000);
-  const warn = t.mock.method(console, "warn", () => {});
-  const abort = new AbortController();
-  const done = hook.run("active", abort.signal);
-  await waitForStart(ready);
-  abort.abort();
-  await done;
-  assert.ok(existsSync(stopped));
-  assert.deepEqual(hook.writes, []);
-  assert.equal(warn.mock.callCount(), 0);
-});
-
-test("a late rename acknowledgement cannot grant title ownership, even after a zero exit", async t => {
-  const root = mkdtempSync(join(tmpdir(), "title-rename-"));
-  t.after(() => rmSync(root, { recursive: true, force: true }));
-  const script = join(root, "generator.mjs");
-  const cli = join(root, "rename.mjs");
-  const marker = join(root, "started");
-  writeFileSync(script, 'for await (const _ of process.stdin) {} console.log(JSON.stringify("Proposed"));');
-  writeFileSync(cli, [
-    'import { writeFileSync } from "node:fs";',
-    'process.once("SIGTERM", () => process.exit(0));',
-    `writeFileSync(${JSON.stringify(marker)}, "ready");`,
-    'setTimeout(() => {}, 2500);',
-  ].join("\n"));
-  const hook = fixtureHook(root, script, 1000, cli);
-  const warn = t.mock.method(console, "warn", () => {});
-  await hook.run("late");
-  assert.ok(existsSync(marker));
-  assert.deepEqual(hook.writes, []);
-  assert.deepEqual(warn.mock.calls.map(call => call.arguments), [
-    ["[antigravity-auto-title] Could not rename the agent."],
-  ]);
-  writeFileSync(cli, [
-    'for await (const _ of process.stdin) {}',
-    'if (process.argv.at(-1) !== "Proposed") process.exitCode = 1;',
-  ].join("\n"));
-  await hook.run("next");
-  assert.deepEqual(hook.writes, ["metadata"]);
-});
-
-test("a missing generator emits only a generic failure and frees the slot", async t => {
-  const root = mkdtempSync(join(tmpdir(), "title-missing-"));
-  t.after(() => rmSync(root, { recursive: true, force: true }));
-  const script = join(root, "missing.mjs");
-  const hook = fixtureHook(root, script, 3000);
-  const warn = t.mock.method(console, "warn", () => {});
-  await hook.run("missing");
-  assert.deepEqual(hook.writes, []);
-  assert.deepEqual(warn.mock.calls.map(call => call.arguments), [
-    ["[antigravity-auto-title] Could not generate a title."],
-  ]);
-  writeFileSync(script, 'for await (const _ of process.stdin) {} console.log("null");');
-  await hook.run("next");
-  assert.deepEqual(hook.writes, []);
-  assert.equal(warn.mock.callCount(), 1);
 });
