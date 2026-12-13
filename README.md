@@ -6,6 +6,30 @@ A standalone [Paseo](https://paseo.sh) server plugin and Agent Skill that automa
 
 > **中文简介**：面向 [Paseo](https://paseo.sh) 的独立 **Antigravity** 会话自动命名插件与零依赖 Python 标题生成器，按 `<分类 Emoji> <对象> | <持续目标>` 格式在每轮对话结束后自动生成高辨识度标题，支持 OpenAI 兼容接口、Codex CLI 与离线启发式三级回退，并内置手动改名锁定与并发竞态保护。
 
+## Try it locally / 本地试用
+
+From the checkout, try the built-in generator with a synthetic request. This command uses the Python standard library and makes no model call. With default settings it prints the JSON string below.
+
+```bash
+python3 generate-title.py --backend heuristic <<'EOF'
+{"current_title":"","original_goal":"Fix token expiry in auth-service","recent_turns":[]}
+EOF
+```
+
+```json
+"🧩 auth-service | Fix token expiry"
+```
+
+默认的 `auto` 模式可能调用外部模型。上面的试用命令只在本地生成标题。要让内置插件也只用本地规则，请在启动 Paseo 的环境里设置 `ANTIGRAVITY_AUTO_TITLE_BACKEND=heuristic`。
+
+## What reaches a model / 模型会收到什么
+
+The hook passes local context to the Python generator. In `auto`, `openai` or `codex` mode, the built-in generator can send the current title, project folder name, original request and recent user text to a configured model. It drops turn IDs and non-user messages and filters common paths, addresses, authorization headers, credential assignments and host context blocks. The `max_context_chars` setting caps the serialized user message including JSON escapes and the title separator. The system prompt and request envelope are separate.
+
+Filtering can miss sensitive text, including project names and details written in ordinary prose. Choose `heuristic` for local generation or `off` to leave titles unchanged. The optional `--details` output includes the original local title on a keep decision. Check it before sharing. A custom generator controls its own data handling.
+
+内置生成器会过滤常见的路径、链接、授权头和密钥赋值，移除回合编号及非用户消息。标题、项目目录名、原始需求和最近的用户文字仍可能包含敏感内容。过滤无法识别所有隐私信息。敏感会话建议使用 `heuristic`，也可用 `off` 关闭改名。分享 `--details` 输出前请检查原始标题。
+
 ## Title Format
 
 Titles follow a consistent scannable structure:

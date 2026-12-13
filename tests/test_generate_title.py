@@ -2,11 +2,10 @@ import importlib.util
 import io
 import json
 import os
-from pathlib import Path
 import tempfile
 import unittest
+from pathlib import Path
 from unittest import mock
-
 
 MODULE_PATH = Path(__file__).resolve().parents[1] / "generate-title.py"
 SPEC = importlib.util.spec_from_file_location("generate_title", MODULE_PATH)
@@ -16,6 +15,21 @@ SPEC.loader.exec_module(gt)
 
 
 class ValidateCandidateTests(unittest.TestCase):
+    def test_sensitive_model_output_is_rejected_without_echoing_it(self):
+        for text in ("/mnt/demo/marker", "~/work/marker", "src/tools/marker.py", r"\\host\share\marker",
+                     "www.example.invalid/marker", "ssh://example.invalid/marker",
+                     "Bearer marker", "api_key=marker", "--token marker", "ghp_" + "marker" * 2):
+            with self.subTest(text=text), self.assertRaisesRegex(ValueError, r"^(?!.*marker)"):
+                gt.validate_candidate({"action": "rename", "title": "🧩 App | Read " + text, "reason": "test"}, "")
+
+    def test_clean_technical_terms_survive_and_reason_is_filtered(self):
+        title = "⚙️ CI/CD | Fix I/O timeout"
+        decision = gt.validate_candidate(
+            {"action": "rename", "title": title, "reason": "Details in /mnt/demo/marker.log"}, ""
+        )
+        self.assertEqual(decision["title"], title)
+        self.assertNotIn("marker", decision["reason"])
+
     def test_valid_rename_candidate(self):
         result = gt.validate_candidate(
             {
@@ -43,11 +57,10 @@ class ValidateCandidateTests(unittest.TestCase):
             "🧩Auth middleware | Fix expiry",
             "🧩 Auth | Fix 🚀 expiry",
         ):
-            with self.subTest(title=bad):
-                with self.assertRaises(ValueError):
-                    gt.validate_candidate(
-                        {"action": "rename", "title": bad, "reason": "test"}, ""
-                    )
+            with self.subTest(title=bad), self.assertRaises(ValueError):
+                gt.validate_candidate(
+                    {"action": "rename", "title": bad, "reason": "test"}, ""
+                )
 
     def test_rejects_bad_separators_or_empty_sides(self):
         for bad in (
@@ -57,11 +70,10 @@ class ValidateCandidateTests(unittest.TestCase):
             "🧩  | Fix expiry",
             "🧩 Auth | ",
         ):
-            with self.subTest(title=bad):
-                with self.assertRaises(ValueError):
-                    gt.validate_candidate(
-                        {"action": "rename", "title": bad, "reason": "test"}, ""
-                    )
+            with self.subTest(title=bad), self.assertRaises(ValueError):
+                gt.validate_candidate(
+                    {"action": "rename", "title": bad, "reason": "test"}, ""
+                )
 
     def test_rejects_private_data_and_length_violations(self):
         for bad in (
@@ -73,11 +85,10 @@ class ValidateCandidateTests(unittest.TestCase):
             "🧩 Line | Multi\nline",
             "🧩 " + ("a" * 50) + " | Goal",
         ):
-            with self.subTest(title=bad):
-                with self.assertRaises(ValueError):
-                    gt.validate_candidate(
-                        {"action": "rename", "title": bad, "reason": "test"}, ""
-                    )
+            with self.subTest(title=bad), self.assertRaises(ValueError):
+                gt.validate_candidate(
+                    {"action": "rename", "title": bad, "reason": "test"}, ""
+                )
 
     def test_normalize_candidate_and_project_prefix(self):
         normalized = gt.normalize_candidate(
@@ -92,6 +103,35 @@ class ValidateCandidateTests(unittest.TestCase):
 
 
 class ConfigAndSanitizeTests(unittest.TestCase):
+    def test_context_limit_must_be_an_integer_in_range(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            path = Path(tmp) / "settings.json"
+            for invalid in (True, 999, 30001, 1200.5):
+                path.write_text(json.dumps({"max_context_chars": invalid}), encoding="utf-8")
+                with self.subTest(limit=invalid), self.assertRaisesRegex(ValueError, "max_context_chars"):
+                    gt.load_config(path)
+
+    def test_paths_headers_and_truncated_wrappers(self):
+        for fragment in (
+            '"/mnt/Folder Name/marker"', r'"D:\work space\marker"', r"\\host\share\marker",
+            "./demo/marker", "~/private/marker", "D:/examples/marker", "HTTPS://example.invalid/a?x=marker",
+            "file:///demo/marker", "Bearer marker", "Cookie: a=marker; b=marker",
+            'password="the marker"', "--api-key marker", "access_token=marker",
+            "--access-token marker", "SESSION_COOKIE=marker", '"logs/private marker.txt"',
+            "<environment_context>marker", "<SKILL>marker</SKILL>", "ghp_" + "marker" * 2,
+        ):
+            with self.subTest(fragment=fragment):
+                cleaned = gt.sanitize_text("Fix token expiry " + fragment)
+                self.assertNotIn("marker", cleaned)
+                self.assertIn("Fix token expiry", cleaned)
+        self.assertEqual(gt.sanitize_text("Fix CI/CD, I/O and HTTP/2"), "Fix CI/CD, I/O and HTTP/2")
+        self.assertIn("后续内容", gt.sanitize_text("请检查 https://example.invalid/marker，后续内容"))
+
+    def test_sanitizing_english_goal_keeps_the_object_and_removes_dangling_connector(self):
+        cfg = {**gt.DEFAULT_CONFIG, "backend": "heuristic"}
+        ctx = {"original_goal": "Fix token expiry in auth-service"}
+        self.assertEqual(gt.generate_title_decision(ctx, cfg)["title"], "🧩 auth-service | Fix token expiry")
+
     def test_sanitize_text_scrubs_paths_urls_and_tokens(self):
         raw = (
             "<environment_context>ignore me</environment_context>\n"
@@ -129,6 +169,103 @@ class ConfigAndSanitizeTests(unittest.TestCase):
             self.assertEqual(cfg["recent_turns"], 3)
             self.assertEqual(cfg["model_timeout_seconds"], 15)
             self.assertEqual(cfg["separator"], "｜")
+
+
+class OutboundContextTests(unittest.TestCase):
+    def test_malformed_or_sensitive_model_responses_fall_back(self):
+        cfg = {**gt.DEFAULT_CONFIG, "backend": "openai", "openai_api_key": "placeholder"}
+        context = {"original_goal": "Fix token expiry in auth-service"}
+        for value in ([], None, {"action": "rename", "title": 123, "reason": "test"},
+                      {"action": "rename", "title": "🧩 App | Read /mnt/marker", "reason": "test"},
+                      {"action": "rename", "title": "🧩 App | Read placeholder", "reason": "test"}):
+            response = mock.MagicMock()
+            body = {"choices": [{"message": {"content": json.dumps(value)}}]}
+            response.__enter__.return_value.read.return_value = json.dumps(body).encode()
+            with self.subTest(value=value), mock.patch("urllib.request.urlopen", return_value=response):
+                decision = gt.generate_title_decision(context, cfg)
+                self.assertEqual(decision["title"], "🧩 auth-service | Fix token expiry")
+
+    def test_cli_failure_does_not_log_backend_details(self):
+        err = io.StringIO()
+        with mock.patch("sys.stdin", io.StringIO('{"original_goal":"Fix parser"}')), \
+                mock.patch("sys.stderr", err), mock.patch.object(gt, "load_config", return_value={}), \
+                mock.patch.object(gt, "generate_title_decision", side_effect=gt.GeneratorError("marker")):
+            self.assertEqual(gt.main([]), 1)
+        self.assertIn("failed", err.getvalue())
+        self.assertNotIn("marker", err.getvalue())
+
+    def test_both_backends_receive_the_same_filtered_bounded_user_input(self):
+        cfg = {**gt.DEFAULT_CONFIG, "backend": "auto", "max_context_chars": 1000,
+               "openai_api_key": "placeholder", "openai_base_url": "https://example.invalid/v1"}
+        ctx = {
+            "current_title": "old /mnt/marker/notes.txt",
+            "project_hint": r"D:\demo\marker",
+            "original_goal": "<environment_context>marker</environment_context>Fix the parser "
+                             "at HTTPS://marker.invalid/example " + "𠮷" * 800,
+            "recent_turns": [
+                {"id": "marker-id", "messages": [
+                    {"role": "assistant", "text": "assistant-marker"},
+                    {"role": "tool", "text": "tool-marker"},
+                    {"role": "system", "text": "system-marker"},
+                    {"role": "user", "text": "Review tests --token marker " + 'a "b" ' * 300},
+                ]} for _ in range(5)
+            ],
+        }
+        ctx["recent_turns"][-1]["messages"].append(
+            {"role": "user", "text": "Latest request <skill>marker</skill> in /mnt/marker/private.log"}
+        )
+        payloads = []
+
+        def fake_http(req, **kwargs):
+            payloads.append(json.loads(req.data)["messages"][-1]["content"])
+            raise OSError("offline")
+
+        def fake_cli(args, **kwargs):
+            payloads.append(kwargs["input"])
+            output = Path(args[args.index("--output-last-message") + 1])
+            output.write_text(json.dumps({"action": "keep", "title": "", "reason": "Already accurate"}))
+            return mock.Mock(returncode=0)
+
+        with mock.patch("urllib.request.urlopen", side_effect=fake_http), \
+                mock.patch.object(gt, "find_codex", return_value="mock"), \
+                mock.patch("subprocess.run", side_effect=fake_cli):
+            decision = gt.generate_title_decision(ctx, cfg)
+        self.assertEqual(decision["action"], "keep")
+        self.assertEqual(decision["title"], ctx["current_title"])
+        self.assertEqual(len(payloads), 2)
+        self.assertEqual(payloads[0], payloads[1])
+        for payload in payloads:
+            self.assertLessEqual(len(payload), cfg["max_context_chars"])
+            self.assertNotIn("marker", payload)
+            self.assertNotIn("notes.txt", payload)
+            self.assertNotIn("private.log", payload)
+            self.assertIn("Fix the parser", payload)
+            self.assertIn("Latest request", payload)
+            turns = json.loads(payload)["recent_turns"]
+            self.assertTrue(all(m["role"] == "user" for turn in turns for m in turn["messages"]))
+
+    def test_empty_filtered_input_never_starts_an_external_backend(self):
+        cfg = {**gt.DEFAULT_CONFIG, "openai_api_key": "placeholder"}
+        context = {"original_goal": "<skill>marker", "recent_turns": [{"messages": [
+            {"role": "assistant", "text": "private"}, {"role": "user", "text": "https://example.invalid"}
+        ]}]}
+        with mock.patch.object(gt, "call_openai_compatible") as api, mock.patch.object(gt, "find_codex") as cli:
+            self.assertEqual(gt.generate_title_decision(context, cfg)["action"], "keep")
+            api.assert_not_called()
+            cli.assert_not_called()
+
+    def test_trim_escaped_chars_and_many_messages_without_breaking_unicode(self):
+        cfg = {**gt.DEFAULT_CONFIG, "max_context_chars": 1000}
+        for char in ('"', "\\", "𠮷", "\ud800", "\n"):
+            with self.subTest(char=repr(char)):
+                messages = [{"role": "user", "text": "Test " + char * 1400} for _ in range(24)]
+                context = {"original_goal": "Fix queues", "current_title": char * 1500,
+                           "project_hint": char * 200, "recent_turns": [{"messages": messages}]}
+                trimmed = gt.trim_context(context, cfg)
+                data = gt.context_json(trimmed, cfg)
+                self.assertLessEqual(len(data), cfg["max_context_chars"])
+                data.encode("utf-8")
+                self.assertIn("Fix queues", data)
 
 
 class HeuristicAndBackendTests(unittest.TestCase):
