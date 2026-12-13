@@ -215,42 +215,80 @@ export function buildGeneratorContext(params: {
   };
 }
 
-function defaultRunGenerator(
+// Node's default timeout sends a signal, but a child can still exit with
+// code zero and buffered output. Expiry invalidates the result immediately.
+function runHookChild(
+  command: string,
+  args: string[],
+  timeoutMs: number,
+  signal: AbortSignal,
+  input?: string,
+): Promise<string> {
+  return new Promise((resolve, reject) => {
+    if (signal.aborted) return reject(new Error("Hook cancelled"));
+    const started = performance.now();
+    let stopped = false;
+    let settled = false;
+    let force: ReturnType<typeof setTimeout> | undefined;
+    const child = execFile(command, args, {
+      encoding: "utf8",
+      env: input === undefined ? process.env : {
+        ...process.env,
+        ANTIGRAVITY_AUTO_TITLE_PARENT_DEADLINE_MS: String(Date.now() + timeoutMs - 1000),
+      },
+    }, (error, stdout) => {
+      settled = true;
+      clearTimeout(timer);
+      clearTimeout(force);
+      signal.removeEventListener("abort", stop);
+      if (error || stopped || signal.aborted || performance.now() - started >= timeoutMs) {
+        reject(new Error("Hook child did not complete in time"));
+      } else {
+        resolve(stdout);
+      }
+    });
+
+    function stop() {
+      if (stopped || settled) return;
+      stopped = true;
+      clearTimeout(timer);
+      // A descendant holding inherited pipes must not keep this slot open.
+      child.stdin?.destroy();
+      child.stdout?.destroy();
+      child.stderr?.destroy();
+      const running = () => child.exitCode === null && child.signalCode === null;
+      if (running()) {
+        // Allow the bundled generator to unwind its temporary directory and CLI.
+        force = setTimeout(() => {
+          if (!settled && running()) child.kill("SIGKILL");
+        }, 250);
+        child.kill("SIGTERM");
+      }
+    }
+    const timer = setTimeout(stop, Math.max(0, timeoutMs - (performance.now() - started)));
+    signal.addEventListener("abort", stop, { once: true });
+    child.stdin?.on("error", stop);
+    child.stdin?.end(input);
+  });
+}
+
+async function defaultRunGenerator(
   context: GeneratorContext,
   config: RuntimeConfig,
   signal: AbortSignal,
 ): Promise<string | null> {
-  return new Promise<string | null>((resolve, reject) => {
-    const child = execFile(
-      config.paths.pythonBin,
-      [config.paths.generatorPath],
-      {
-        signal,
-        timeout: config.generatorTimeoutMs,
-        // Include generator startup in the hook budget and leave room for local fallback.
-        env: {
-          ...process.env,
-          ANTIGRAVITY_AUTO_TITLE_PARENT_DEADLINE_MS: String(Date.now() + config.generatorTimeoutMs - 1000),
-        },
-      },
-      (error, stdout) => {
-        if (error) {
-          return reject(new Error(`Title generator failed or timed out: ${error.message}`));
-        }
-        try {
-          const parsed = JSON.parse(stdout);
-          resolve(typeof parsed === "string" && parsed.trim() ? parsed : null);
-        } catch (parseError) {
-          reject(parseError);
-        }
-      },
-    );
-    child.stdin?.on("error", reject);
-    child.stdin?.end(JSON.stringify(context));
-  });
+  const stdout = await runHookChild(
+    config.paths.pythonBin,
+    [config.paths.generatorPath],
+    config.generatorTimeoutMs,
+    signal,
+    JSON.stringify(context),
+  );
+  const parsed = JSON.parse(stdout);
+  return typeof parsed === "string" && parsed.trim() ? parsed : null;
 }
 
-function defaultRenameAgent(
+async function defaultRenameAgent(
   agentId: string,
   title: string,
   config: RuntimeConfig,
@@ -262,14 +300,7 @@ function defaultRenameAgent(
   const command = useNodeExec ? process.execPath : config.paths.paseoBin;
   const commandArgs = useNodeExec ? [config.paths.paseoBin, ...args] : args;
 
-  return new Promise<void>((resolve, reject) => {
-    execFile(command, commandArgs, { signal, timeout: config.paseoCliTimeoutMs }, (error) => {
-      if (error) {
-        return reject(new Error(`Paseo could not rename the agent: ${error.message}`));
-      }
-      resolve();
-    });
-  });
+  await runHookChild(command, commandArgs, config.paseoCliTimeoutMs, signal);
 }
 
 interface TitleSlot {

@@ -157,6 +157,21 @@ for handling the hook's cutoff.
 内置生成器把最后 1 秒留给本地回退和输出。若启动后模型时间已用完，跳过两种模型。
 慢速 HTTP 流仍可能来不及回退。单独运行 Python 继续使用所设的 3 到 60 秒模型预算。
 
+### Cancellation and late results / 取消与迟到的结果
+
+After cancellation or a generator timeout, the hook discards buffered output even if the
+child later exits successfully. It requests shutdown and gives the direct child up to
+250 ms of cleanup time before forcing termination. The bundled POSIX generator can use
+this time to stop its CLI subprocess and unwind temporary files. A custom generator
+must manage its own descendants. Cleanup can extend the wait beyond the result window.
+
+A rename request already sent to Paseo cannot be recalled. If its acknowledgement is late,
+the hook leaves ownership metadata unchanged. Check the actual session title before retrying.
+
+取消或超时后，插件丢弃已缓冲的结果，单独给直接子进程最多 250 毫秒清理时间。
+内置生成器在 POSIX 上会尝试清理下游命令和临时文件。自定义程序需要自行管理子进程。
+已经发给 Paseo 的改名请求无法撤回，若确认迟到，插件不会据此更新标题归属。请先核对实际标题。
+
 ## How Manual Titles Are Protected
 
 Paseo does not expose an explicit "manual vs. automatic" title flag. The plugin checks the following before updating a title.

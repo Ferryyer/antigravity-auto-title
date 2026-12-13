@@ -350,6 +350,56 @@ class BackendFailureTests(unittest.TestCase):
                 self.assertNotIn("marker", str(error.exception))
             cli.assert_called_once()
 
+    @unittest.skipUnless(os.name == "posix", "requires POSIX signals and file locking")
+    def test_cancelled_hook_generator_releases_its_own_cli_and_temporary_files(self):
+        import fcntl
+        import subprocess
+        import sys
+        import time
+
+        with tempfile.TemporaryDirectory() as folder:
+            root = Path(folder)
+            helper = root / "fixture-backend"
+            helper.write_text(
+                "#!/usr/bin/env python3\n"
+                "import fcntl, time\n"
+                "from pathlib import Path\n"
+                "root = Path(__file__).parent\n"
+                "with (root / 'busy').open('w') as lock:\n"
+                "    fcntl.flock(lock, fcntl.LOCK_EX)\n"
+                "    (root / 'started').touch()\n"
+                "    time.sleep(2)\n",
+                encoding="utf-8",
+            )
+            helper.chmod(0o700)
+            config = root / "settings.json"
+            config.write_text(json.dumps({"backend": "codex", "codex_bin": str(helper)}))
+            env = {"HOME": folder, "TMPDIR": folder, "PATH": os.path.dirname(sys.executable) + os.pathsep + os.defpath,
+                   gt.PARENT_DEADLINE: str(round(time.time() * 1000) + 12000)}
+            with subprocess.Popen(
+                [sys.executable, "-I", "-S", str(MODULE_PATH.resolve()), "--config", str(config)],
+                stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.PIPE,
+                cwd=folder, env=env,
+            ) as child:
+                try:
+                    child.stdin.write(json.dumps(self.context).encode())
+                    child.stdin.close()
+                    limit = time.monotonic() + 5
+                    while not (root / "started").exists() and child.poll() is None and time.monotonic() < limit:
+                        time.sleep(0.01)
+                    self.assertTrue((root / "started").exists(), "fixture not ready")
+                    child.terminate()
+                    self.assertNotEqual(child.wait(timeout=3), 0)
+                    self.assertEqual(child.stdout.read(), b"")
+                    self.assertEqual(child.stderr.read(), b"")
+                finally:
+                    if child.poll() is None:
+                        child.kill()
+                        child.wait(timeout=3)
+            with (root / "busy").open() as lock:
+                fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
+            self.assertEqual(list(root.glob("antigravity-auto-title-*")), [])
+
     def test_parent_deadline_caps_model_time_after_startup(self):
         for now, deadline_ms, expected in [(100, "101250", 1.25), (100, "120000", 3)]:
             with self.subTest(deadline_ms=deadline_ms), mock.patch.dict(
