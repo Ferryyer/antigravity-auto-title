@@ -350,6 +350,45 @@ class BackendFailureTests(unittest.TestCase):
                 self.assertNotIn("marker", str(error.exception))
             cli.assert_called_once()
 
+    def test_parent_deadline_caps_model_time_after_startup(self):
+        for now, deadline_ms, expected in [(100, "101250", 1.25), (100, "120000", 3)]:
+            with self.subTest(deadline_ms=deadline_ms), mock.patch.dict(
+                os.environ, {"ANTIGRAVITY_AUTO_TITLE_PARENT_DEADLINE_MS": deadline_ms}
+            ), mock.patch("time.time", return_value=now), mock.patch(
+                "time.monotonic", return_value=500
+            ), mock.patch.object(gt, "call_openai_compatible", return_value={
+                "action": "keep", "title": "", "reason": "fixture"
+            }) as http:
+                gt.generate_title_decision(self.context, self.config)
+                self.assertEqual(http.call_args.kwargs["deadline"], 500 + expected)
+
+    def test_expired_parent_skips_both_model_backends(self):
+        for fallback in (False, True):
+            with self.subTest(fallback=fallback), mock.patch.dict(
+                os.environ, {"ANTIGRAVITY_AUTO_TITLE_PARENT_DEADLINE_MS": "123000"}
+            ), mock.patch("time.time", return_value=124), mock.patch.object(
+                gt, "call_openai_compatible", side_effect=AssertionError("model called")
+            ), mock.patch.object(gt, "find_codex", side_effect=AssertionError("CLI started")):
+                config = dict(self.config, fallback_heuristic=fallback)
+                result = gt.generate_title_decision(self.context, config)
+                self.assertEqual(result["action"], "rename" if fallback else "keep")
+
+    def test_parent_budget_is_shared_with_cli_after_failed_http(self):
+        def fail(*args, **kwargs):
+            self.assertEqual(kwargs["deadline"], 501.25)
+            clock.return_value += 1
+            raise gt.GeneratorError("simulated")
+
+        with mock.patch.dict(os.environ, {"ANTIGRAVITY_AUTO_TITLE_PARENT_DEADLINE_MS": "101250"}), \
+                mock.patch("time.time", return_value=100), \
+                mock.patch("time.monotonic", return_value=500) as clock, \
+                mock.patch.object(gt, "call_openai_compatible", side_effect=fail), \
+                mock.patch.object(gt, "find_codex", return_value="mock"), \
+                mock.patch("subprocess.run", side_effect=OSError) as run:
+            gt.generate_title_decision(self.context, self.config)
+            self.assertEqual(run.call_args.kwargs["timeout"], 0.25)
+            self.assertNotIn("ANTIGRAVITY_AUTO_TITLE_PARENT_DEADLINE_MS", run.call_args.kwargs["env"])
+
     def test_exhausted_budget_skips_codex_and_rejects_late_success(self):
         for success in (True, False):
             def http_request(*args, success=success, **kwargs):

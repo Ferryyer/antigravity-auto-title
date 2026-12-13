@@ -131,14 +131,31 @@ Codex. The generator ignores late replies and falls back to local rules if
 attempts leave the title alone. A failed explicitly selected model can return
 an error.
 
-HTTP timeouts apply to individual blocking operations. A slow stream can
-take longer than the budget. The Node hook has a separate subprocess timeout
-of at most 28 seconds. Allow room for startup and fallback, for example
-`ANTIGRAVITY_AUTO_TITLE_TIMEOUT=18` and `ANTIGRAVITY_AUTO_TITLE_TIMEOUT_MS=22000`.
+The hook waits 22 seconds for the generator by default. If you set
+`ANTIGRAVITY_AUTO_TITLE_TIMEOUT` or `model_timeout_seconds`, it allows two extra
+seconds for startup and fallback, capped at 28 seconds in total. The seconds
+environment variable takes precedence over the file. An explicit
+`ANTIGRAVITY_AUTO_TITLE_TIMEOUT_MS` overrides the inferred hook limit.
 
-HTTP 响应体和 Codex 最后一条消息分别限 64 KiB。自动模式下两次模型尝试共用时间预算。
-超时结果会被丢弃，时间用完后不再启动下一个模型。默认改用本地规则，关闭回退时自动模式保留原标题。
-网络超时针对单次阻塞操作，慢速传输可能超过总预算。Node 最多等待 28 秒，配置时请给启动与回退留出余量。
+| Model seconds | Explicit hook limit | Generator timeout | Maximum time for models inside the hook |
+| --- | --- | --- | --- |
+| 18 (default) | unset | 22 s | 18 s |
+| 10 | unset | 12 s | 10 s |
+| 60 | unset | 28 s | 27 s minus startup |
+| 18 | 5000 ms | 5 s | 4 s minus startup |
+
+The built-in Python generator reserves the last second of the hook window for
+local fallback and output. If the model window is already over, it skips both
+model backends. HTTP timeouts apply to individual blocking operations, so a
+slow stream can still prevent a timely fallback. Running Python directly
+keeps the configured 3–60 second model budget. A custom generator is responsible
+for handling the hook's cutoff.
+
+两次模型尝试共用时间预算，HTTP 响应体和 Codex 最后一条消息各限 64 KiB。
+未指定超时时，插件等待 22 秒，模型默认使用 18 秒。若设置秒数，插件在此基础上多留
+2 秒，总时限不超过 28 秒。秒数环境变量优先于配置文件，显式毫秒设置优先于推算值。
+内置生成器把最后 1 秒留给本地回退和输出。若启动后模型时间已用完，跳过两种模型。
+慢速 HTTP 流仍可能来不及回退。单独运行 Python 继续使用所设的 3 到 60 秒模型预算。
 
 ## How Manual Titles Are Protected
 

@@ -130,14 +130,17 @@ export function resolveConfig(
         ? fileConfig.enabled
         : true;
 
-  const modelTimeoutMs =
-    typeof fileConfig.model_timeout_seconds === "number"
-      ? fileConfig.model_timeout_seconds * 1000 + 2000
-      : 22000;
-
+  // Match the Python configuration order. Keep the original 22s default
+  // when no model timeout was set, and allow a separate hard hook limit.
+  const rawSeconds = env.ANTIGRAVITY_AUTO_TITLE_TIMEOUT || fileConfig.model_timeout_seconds;
+  const seconds = typeof rawSeconds === "string" && /^\+?[0-9]+$/.test(rawSeconds.trim())
+    ? Number(rawSeconds)
+    : rawSeconds;
+  const inferredMs = typeof seconds === "number" && Number.isInteger(seconds)
+    && seconds >= 3 && seconds <= 60 ? seconds * 1000 + 2000 : 22000;
   const generatorTimeoutMs = clampInt(
     env.ANTIGRAVITY_AUTO_TITLE_TIMEOUT_MS,
-    clampInt(modelTimeoutMs, 22000, 3000, 28000),
+    Math.min(inferredMs, 28000),
     3000,
     28000,
   );
@@ -221,7 +224,15 @@ function defaultRunGenerator(
     const child = execFile(
       config.paths.pythonBin,
       [config.paths.generatorPath],
-      { signal, timeout: config.generatorTimeoutMs },
+      {
+        signal,
+        timeout: config.generatorTimeoutMs,
+        // Include generator startup in the hook budget and leave room for local fallback.
+        env: {
+          ...process.env,
+          ANTIGRAVITY_AUTO_TITLE_PARENT_DEADLINE_MS: String(Date.now() + config.generatorTimeoutMs - 1000),
+        },
+      },
       (error, stdout) => {
         if (error) {
           return reject(new Error(`Title generator failed or timed out: ${error.message}`));

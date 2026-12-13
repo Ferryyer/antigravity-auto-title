@@ -957,6 +957,21 @@ def _read_reply(stream: BinaryIO, content_length: str | None = None) -> str:
     return raw.decode("utf-8")
 
 
+PARENT_DEADLINE = "ANTIGRAVITY_AUTO_TITLE_PARENT_DEADLINE_MS"
+
+
+def _model_deadline(config: dict[str, Any]) -> float:
+    """Translate the hook's remaining wall time once, then use a monotonic clock."""
+    start = time.monotonic()
+    budget = config["model_timeout_seconds"]
+    raw = os.environ.get(PARENT_DEADLINE)
+    if raw is not None:
+        if not re.fullmatch(r"[0-9]{1,16}", raw):
+            raise GeneratorError("Invalid parent deadline")
+        budget = min(budget, max(0.0, int(raw) / 1000 - time.time()))
+    return start + budget
+
+
 def _remaining(deadline: float) -> float:
     remaining = deadline - time.monotonic()
     if remaining <= 0:
@@ -1091,7 +1106,7 @@ def call_codex_cli(
             "-",
         ]
         env = os.environ.copy()
-        for key in ("CODEX_THREAD_ID", "CODEX_SESSION_ID", "CODEX_APP_TOOLS_PIPE_PATH"):
+        for key in ("CODEX_THREAD_ID", "CODEX_SESSION_ID", "CODEX_APP_TOOLS_PIPE_PATH", PARENT_DEADLINE):
             env.pop(key, None)
 
         kwargs: dict[str, Any] = {}
@@ -1219,9 +1234,9 @@ def _decide(trimmed: dict[str, Any], config: dict[str, Any]) -> dict[str, str]:
         }
 
     backend = config["backend"]
-    deadline = time.monotonic() + config["model_timeout_seconds"]
+    deadline = _model_deadline(config)
 
-    if backend in ("openai", "auto") and config.get("openai_api_key"):
+    if backend in ("openai", "auto") and config.get("openai_api_key") and time.monotonic() < deadline:
         try:
             decision = call_openai_compatible(trimmed, config, deadline=deadline)
             # Socket timeouts apply to individual operations. Discard late results.
