@@ -678,3 +678,73 @@ test("separate agents generate independently even when their turn IDs match", as
   await first;
   assert.deepEqual(writes, ["second Title second", "first Title first"]);
 });
+
+test("hook timeout follows model seconds unless an explicit millisecond limit wins", t => {
+  const root = mkdtempSync(join(tmpdir(), "title-budget-"));
+  t.after(() => rmSync(root, { recursive: true, force: true }));
+  const path = join(root, "config.json");
+  const env = { ANTIGRAVITY_AUTO_TITLE_CONFIG: path };
+  const timeout = (extra: NodeJS.ProcessEnv = {}) =>
+    resolveConfig({ ...env, ...extra }, root, root).generatorTimeoutMs;
+  assert.equal(timeout(), 22000);
+  for (const seconds of [3, 10, 26, 60]) {
+    for (const value of [seconds, String(seconds)]) {
+      writeFileSync(path, JSON.stringify({ model_timeout_seconds: value }));
+      assert.equal(timeout(), Math.min(28000, seconds * 1000 + 2000));
+      assert.equal(timeout({ ANTIGRAVITY_AUTO_TITLE_TIMEOUT: "" }), timeout());
+    }
+  }
+  for (const [seconds, ms] of [["3", 5000], [" 15 ", 17000], ["30", 28000], ["60", 28000]] as const) {
+    assert.equal(timeout({ ANTIGRAVITY_AUTO_TITLE_TIMEOUT: seconds }), ms);
+  }
+  assert.equal(timeout({
+    ANTIGRAVITY_AUTO_TITLE_TIMEOUT: "60", ANTIGRAVITY_AUTO_TITLE_TIMEOUT_MS: "4500",
+  }), 4500);
+  assert.equal(timeout({ ANTIGRAVITY_AUTO_TITLE_TIMEOUT_MS: "100000" }), 28000);
+  assert.equal(timeout({ ANTIGRAVITY_AUTO_TITLE_TIMEOUT_MS: "50" }), 3000);
+});
+
+function fixtureHook(root: string, script: string, timeout: number) {
+  const config = resolveConfig({
+    ANTIGRAVITY_AUTO_TITLE_PYTHON: process.execPath,
+    ANTIGRAVITY_AUTO_TITLE_GENERATOR: script,
+  }, root, root);
+  config.generatorTimeoutMs = timeout;
+  const writes: string[] = [];
+  const handler = createAutoTitleHandler({
+    config,
+    renameAgent: async (_, name) => { writes.push(name); },
+  });
+  const run = (turnId: string, signal = new AbortController().signal) => {
+    const agent = { id: "fixture", provider: "antigravity", cwd: "demo", title: "Test input" };
+    const ref = {
+      timeline: { refetch: async () => ({
+        agent, epoch: 1,
+        entries: [{ turnId, item: { type: "user_message", text: "Test input" } }],
+      }) },
+      refresh: async () => ({ agent }),
+      setMetadata: async () => { writes.push("metadata"); },
+    };
+    return handler(
+      { agent, turnId, outcome: { kind: "completed" } },
+      { paseo: { agents: { ref: () => ref } } as never, signal },
+    );
+  };
+  return { run, writes };
+}
+
+test("the real subprocess receives an absolute model cutoff with room for fallback", async t => {
+  const root = mkdtempSync(join(tmpdir(), "title-hook-"));
+  t.after(() => rmSync(root, { recursive: true, force: true }));
+  const script = join(root, "generator.mjs");
+  writeFileSync(script, [
+    "for await (const _ of process.stdin) {}",
+    "console.log(JSON.stringify(process.env.ANTIGRAVITY_AUTO_TITLE_PARENT_DEADLINE_MS || 'missing'));",
+  ].join("\n"));
+  const hook = fixtureHook(root, script, 7000);
+  const before = Date.now();
+  await hook.run("turn");
+  const deadline = Number(hook.writes[0]);
+  assert.ok(deadline >= before + 6000 && deadline <= Date.now() + 6000);
+  assert.equal(hook.writes[1], "metadata");
+});
